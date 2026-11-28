@@ -345,7 +345,7 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 1.10.2 (2026-11-28)
 * (@GermanBluefox) Fixed: the memory grew with every new MCP session (about 0.5 MB each), because the sessions of clients that never end them with `DELETE` were kept forever; a session is now closed after an hour without requests
 
 ### 1.10.1 (2026-11-28)
