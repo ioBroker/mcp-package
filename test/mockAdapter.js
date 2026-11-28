@@ -12,6 +12,55 @@ function patternToRegExp(pattern) {
     return new RegExp(`^${escaped.replace(/\*/g, '.*')}$`);
 }
 
+/** Adapters that js-controller shows the protected settings of other instances (`NO_PROTECT_ADAPTERS`). */
+const NO_PROTECT_ADAPTERS = ['admin', 'iot', 'cloud', 'discovery'];
+
+/**
+ * What another adapter reads of an object, like js-controller: the `protectedNative` fields of an instance or
+ * adapter (passwords, keys) are removed from `native`, except for the own adapter, admin, iot, cloud and discovery.
+ *
+ * @param obj a copy of the stored object
+ * @param adapterName name of the reading adapter
+ */
+function withoutProtectedNative(obj, adapterName) {
+    if (
+        obj?.native &&
+        Array.isArray(obj.protectedNative) &&
+        obj._id?.startsWith('system.adapter.') &&
+        !NO_PROTECT_ADAPTERS.includes(adapterName) &&
+        obj._id.split('.')[2] !== adapterName
+    ) {
+        for (const field of obj.protectedNative) {
+            delete obj.native[field];
+        }
+    }
+    return obj;
+}
+
+/**
+ * The deep merge of `extend(true, target, source)` (node.extend), as js-controller merges with `extendObject`:
+ * objects into objects, lists element by element; the rest replaces.
+ *
+ * @param target the old value, changed in place
+ * @param source the change
+ */
+function deepExtend(target, source) {
+    for (const [key, value] of Object.entries(source)) {
+        if (value === undefined) {
+            continue;
+        }
+        if (Array.isArray(value)) {
+            target[key] = deepExtend(Array.isArray(target[key]) ? target[key] : [], value);
+        } else if (value && typeof value === 'object') {
+            const old = target[key];
+            target[key] = deepExtend(old && typeof old === 'object' && !Array.isArray(old) ? old : {}, value);
+        } else {
+            target[key] = value;
+        }
+    }
+    return target;
+}
+
 /** The objects every test starts with. */
 function defaultObjects() {
     const objects = {
@@ -269,14 +318,16 @@ function createMockAdapter() {
             if (options && options.user && !canReadObject(objects[id], options.user)) {
                 return Promise.reject(new Error('permissionError'));
             }
-            return Promise.resolve(objects[id] ? JSON.parse(JSON.stringify(objects[id])) : null);
+            return Promise.resolve(
+                objects[id] ? withoutProtectedNative(JSON.parse(JSON.stringify(objects[id])), adapter.name) : null,
+            );
         },
         getForeignObjectsAsync(pattern, type) {
             const regExp = patternToRegExp(pattern);
             const result = {};
             for (const [id, obj] of Object.entries(objects)) {
                 if (regExp.test(id) && (!type || obj.type === type)) {
-                    result[id] = JSON.parse(JSON.stringify(obj));
+                    result[id] = withoutProtectedNative(JSON.parse(JSON.stringify(obj)), adapter.name);
                 }
             }
             return Promise.resolve(result);
@@ -297,19 +348,33 @@ function createMockAdapter() {
             }
             return Promise.resolve({ rows: rowsOfType(search, params) });
         },
-        extendForeignObjectAsync(id, obj) {
+        /** Like js-controller: merged deep into the stored object, which still has its protected fields */
+        extendForeignObjectAsync(id, obj, options) {
             extended.push(id);
+            const change = JSON.parse(JSON.stringify(obj));
             const existing = objects[id] || {};
-            objects[id] = {
-                ...existing,
-                ...obj,
-                common: { ...existing.common, ...obj.common },
-                native: { ...existing.native, ...obj.native },
-            };
+            // js-controller replaces these instead of merging them
+            if (change.common && 'members' in change.common && existing.common?.members) {
+                existing.common.members = [];
+            }
+            for (const key of ['repositories', 'certificates', 'devices']) {
+                if (change.native && key in change.native && existing.native?.[key]) {
+                    existing.native[key] = Array.isArray(existing.native[key]) ? [] : {};
+                }
+            }
+            change.from ||= `system.adapter.${adapter.namespace}`;
+            change.user ||= options?.user || 'system.user.admin';
+            change.ts ||= Date.now();
+            objects[id] = { ...deepExtend(existing, change), _id: id };
             return Promise.resolve({ id });
         },
-        setForeignObjectAsync(id, obj) {
-            objects[id] = { ...JSON.parse(JSON.stringify(obj)), _id: id };
+        /** Like js-controller: `from`, `user` and `ts` are only set if the object has none */
+        setForeignObjectAsync(id, obj, options) {
+            const stored = { ...JSON.parse(JSON.stringify(obj)), _id: id };
+            stored.from ||= `system.adapter.${adapter.namespace}`;
+            stored.user ||= options?.user || 'system.user.admin';
+            stored.ts ||= Date.now();
+            objects[id] = stored;
             return Promise.resolve({ id });
         },
         delForeignObjectAsync(id, options) {
@@ -322,6 +387,15 @@ function createMockAdapter() {
                 }
             }
             return Promise.resolve();
+        },
+
+        /** Not the encryption of js-controller, but as recognisable: `encrypt(value)` with the system secret */
+        encrypt(secretVal, value) {
+            if (value === undefined) {
+                value = secretVal;
+                secretVal = 'system-secret';
+            }
+            return `encrypted(${secretVal}:${value})`;
         },
 
         // --- states ---------------------------------------------------------

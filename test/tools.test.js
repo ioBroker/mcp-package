@@ -543,6 +543,115 @@ describe('writing tools', () => {
         assert.equal(ctx.objects['hue.0.light.state'].native.extra, 1);
     });
 
+    it('set_object writes a changed object anew: from, user and ts of the old one are not kept', async () => {
+        ctx.objects['hue.0.light.state'].from = 'system.adapter.hue.0';
+        ctx.objects['hue.0.light.state'].ts = 1;
+        await callOk(ctx.mcp, 'set_object', { id: 'hue.0.light.state', obj: { common: { name: 'New' } } });
+        const stored = ctx.objects['hue.0.light.state'];
+        assert.equal(stored.from, 'system.adapter.mcp.0');
+        assert.ok(stored.ts > 1, 'the old timestamp was kept');
+    });
+
+    /** An instance with protected settings, like cloud.0: what js-controller hides from other adapters */
+    const protectedInstance = () => ({
+        _id: 'system.adapter.cloud.0',
+        type: 'instance',
+        common: { name: 'cloud', enabled: true, titleLang: { en: 'Cloud', de: 'Cloud' } },
+        protectedNative: ['login', 'pass', 'apikey'],
+        encryptedNative: ['pass'],
+        native: {
+            login: 'user@example.com',
+            pass: 'encrypted(old)',
+            apikey: '@pro_key',
+            instance: 'web.0',
+            allowedServices: ['ifttt', 'text2command'],
+            options: { a: 1, b: 2 },
+        },
+    });
+
+    it('set_object keeps the protected settings of an instance it cannot read', async () => {
+        ctx.objects['system.adapter.cloud.0'] = protectedInstance();
+        const read = await callOk(ctx.mcp, 'get_object', { id: 'system.adapter.cloud.0' });
+        assert.equal(JSON.stringify(read).includes('@pro_key'), false, 'get_object shows a protected field');
+
+        // what restarted cloud.0 on vitanova and wiped its login: disabled and enabled again
+        await callOk(ctx.mcp, 'set_object', { id: 'system.adapter.cloud.0', obj: { common: { enabled: false } } });
+        await callOk(ctx.mcp, 'set_object', { id: 'system.adapter.cloud.0', obj: { common: { enabled: true } } });
+        await callOk(ctx.mcp, 'set_object', {
+            id: 'system.adapter.cloud.0',
+            obj: { native: { instance: 'web.1', allowedServices: ['ifttt', 'text2command', 'simpleApi'] } },
+        });
+
+        const stored = ctx.objects['system.adapter.cloud.0'];
+        assert.deepEqual(stored.native, {
+            ...protectedInstance().native,
+            instance: 'web.1',
+            allowedServices: ['ifttt', 'text2command', 'simpleApi'],
+        });
+        assert.equal(stored.common.enabled, true);
+        assert.deepEqual(stored.common.titleLang, { en: 'Cloud', de: 'Cloud' });
+        assert.ok(ctx.extended.includes('system.adapter.cloud.0'), 'not merged by js-controller');
+    });
+
+    it('set_object refuses a change that the merge into a protected instance cannot make', async () => {
+        ctx.objects['system.adapter.cloud.0'] = protectedInstance();
+        for (const [native, kept] of [
+            [{ allowedServices: ['ifttt'] }, 'native.allowedServices[1]'],
+            [{ options: { a: 5 } }, 'native.options.b'],
+        ]) {
+            const result = await call(ctx.mcp, 'set_object', { id: 'system.adapter.cloud.0', obj: { native } });
+            assert.equal(result.isError, true, `${kept}: not refused`);
+            assert.ok(result.json.error.includes(`would keep ${kept}`), result.json.error);
+        }
+        const name = await call(ctx.mcp, 'set_object', {
+            id: 'system.adapter.cloud.0',
+            obj: { common: { titleLang: { en: 'Cloud' } } },
+        });
+        assert.match(name.json.error, /would keep common\.titleLang\.de/);
+        assert.deepEqual(ctx.objects['system.adapter.cloud.0'], protectedInstance(), 'changed anyway');
+
+        // replacing a value of another type, a longer list and all old keys are fine
+        await callOk(ctx.mcp, 'set_object', {
+            id: 'system.adapter.cloud.0',
+            obj: { native: { options: { a: 5, b: 2, c: 3 }, allowedServices: null } },
+        });
+        assert.deepEqual(ctx.objects['system.adapter.cloud.0'].native.options, { a: 5, b: 2, c: 3 });
+        assert.equal(ctx.objects['system.adapter.cloud.0'].native.allowedServices, null);
+        assert.equal(ctx.objects['system.adapter.cloud.0'].native.apikey, '@pro_key');
+    });
+
+    it('set_object encrypts a new value of an encryptedNative field, but not the stored one', async () => {
+        const instance = protectedInstance();
+        // a field encrypted, but not protected: get_object shows its stored, encrypted value
+        instance.encryptedNative.push('token');
+        instance.native.token = 'encrypted(old-token)';
+        ctx.objects['system.adapter.cloud.0'] = instance;
+
+        await callOk(ctx.mcp, 'set_object', {
+            id: 'system.adapter.cloud.0',
+            obj: { native: { pass: 'new secret', token: 'encrypted(old-token)', instance: 'web.2' } },
+        });
+        const stored = ctx.objects['system.adapter.cloud.0'].native;
+        assert.equal(stored.pass, 'encrypted(system-secret:new secret)');
+        assert.equal(stored.token, 'encrypted(old-token)', 'the stored value was encrypted again');
+        assert.equal(stored.instance, 'web.2');
+        assert.equal(stored.login, 'user@example.com');
+
+        // the same for an object without protected fields, written whole
+        ctx.objects['system.adapter.hue.0'] = {
+            _id: 'system.adapter.hue.0',
+            type: 'instance',
+            common: { name: 'hue', enabled: true },
+            encryptedNative: ['user'],
+            native: { user: 'encrypted(bridge-user)', host: '192.168.1.2' },
+        };
+        await callOk(ctx.mcp, 'set_object', { id: 'system.adapter.hue.0', obj: { native: { user: 'bridge-2' } } });
+        assert.deepEqual(ctx.objects['system.adapter.hue.0'].native, {
+            user: 'encrypted(system-secret:bridge-2)',
+            host: '192.168.1.2',
+        });
+    });
+
     it('set_object creates a missing object', async () => {
         await callOk(ctx.mcp, 'set_object', {
             id: '0_userdata.0.fresh',

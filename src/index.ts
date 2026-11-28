@@ -2254,7 +2254,10 @@ export default class McpServer {
                     },
                     description:
                         'Create or update an ioBroker object. An existing object is updated by merging the ' +
-                        'provided common/native; a missing one is created from the provided object.',
+                        'provided common/native: each of their keys replaces the old value, the other keys stay; ' +
+                        'other fields are ignored. A missing one is created from the provided object. Fields named ' +
+                        'in encryptedNative (passwords) are given in plain text and stored encrypted. The protected ' +
+                        'settings of an instance (protectedNative, hidden from get_object) are kept.',
                     inputSchema: {
                         id: z.string().describe('Object ID'),
                         // Deliberately `looseObject` and not `record`: the MCP SDK converts the tool
@@ -4568,20 +4571,163 @@ export default class McpServer {
         await this.adapter.renameAsync(from.adapterName, from.fileName, to.fileName, { user: this.user });
     }
 
-    /** Create or update an object, merging common/native into an existing object (n8n `setIobObject`). */
+    /**
+     * Create or update an object (n8n `setIobObject`). An existing object gets the given `common` and `native`: each
+     * of their keys replaces the old value as a whole, the other keys stay; the other fields of `obj` are ignored.
+     *
+     * js-controller hides the `protectedNative` fields (passwords, keys) of instances and adapters from the other
+     * adapters: they are missing in `native` of what this adapter reads. Written back whole, such an object would
+     * lose them. So it is changed with `extendForeignObject`, which merges the change into the stored object. That
+     * merge goes deep; a change it cannot make as asked (a shorter list, a key less in a nested object) is refused.
+     *
+     * A new value of an `encryptedNative` field is encrypted, as admin stores it.
+     */
     private async setObject(id: string, obj: Partial<ioBroker.Object>): Promise<{ id: string }> {
-        let existing = await this.adapter.getForeignObjectAsync(id, { user: this.user });
-        if (existing) {
-            if (obj.common) {
-                existing.common = { ...existing.common, ...obj.common } as ioBroker.ObjectCommon;
-            }
-            if (obj.native) {
-                existing.native = { ...existing.native, ...obj.native };
-            }
-        } else {
-            existing = obj as ioBroker.Object;
+        const existing = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        if (!existing) {
+            await this.adapter.setForeignObjectAsync(id, obj as ioBroker.Object, { user: this.user });
+            return { id };
         }
-        return this.adapter.setForeignObjectAsync(id, existing, { user: this.user });
+        const native = obj.native ? this.encryptNative(existing, obj.native) : undefined;
+
+        if (McpServer.mayHideNative(id, existing)) {
+            const change: Partial<ioBroker.Object> = {};
+            if (obj.common) {
+                McpServer.assertDeepMergeReplaces(id, 'common', existing.common, obj.common);
+                change.common = obj.common as ioBroker.ObjectCommon;
+            }
+            if (native) {
+                McpServer.assertDeepMergeReplaces(id, 'native', existing.native, native);
+                change.native = native;
+            }
+            await this.adapter.extendForeignObjectAsync(id, change, { user: this.user });
+            return { id };
+        }
+
+        const merged: ioBroker.Object & { from?: string; user?: string; ts?: number } = { ...existing };
+        if (obj.common) {
+            merged.common = { ...existing.common, ...obj.common } as ioBroker.ObjectCommon;
+        }
+        if (native) {
+            merged.native = { ...existing.native, ...native };
+        }
+        // This call writes it now: js-controller sets them anew only if they are missing
+        delete merged.from;
+        delete merged.user;
+        delete merged.ts;
+        await this.adapter.setForeignObjectAsync(id, merged, { user: this.user });
+        return { id };
+    }
+
+    /**
+     * May js-controller have hidden fields of this object from the adapter? It removes the `protectedNative` fields
+     * from `native` of `system.adapter.*` objects for all adapters but the own one, admin, iot, cloud and discovery.
+     *
+     * @param id ID of the object
+     * @param obj the object as read
+     */
+    private static mayHideNative(id: string, obj: ioBroker.Object): boolean {
+        const fields = (obj as { protectedNative?: unknown }).protectedNative;
+        return id.startsWith('system.adapter.') && Array.isArray(fields) && fields.length > 0;
+    }
+
+    /**
+     * Throws if the deep merge of js-controller (`extend(true, old, change)`) would not give the replacement
+     * `set_object` stands for: if it would keep a key of a nested object or an element of a list that the new
+     * value has not. The keys of `common` and `native` themselves are merged anyway. `common.members` and
+     * `native.repositories`, `native.certificates` and `native.devices` are replaced by js-controller.
+     *
+     * @param id ID of the object
+     * @param part "common" or "native"
+     * @param oldPart the part as read
+     * @param newPart the given part
+     */
+    private static assertDeepMergeReplaces(
+        id: string,
+        part: 'common' | 'native',
+        oldPart: Record<string, unknown> | undefined,
+        newPart: Record<string, unknown>,
+    ): void {
+        const replaced = part === 'common' ? ['members'] : ['repositories', 'certificates', 'devices'];
+        for (const [key, value] of Object.entries(newPart)) {
+            const kept = replaced.includes(key)
+                ? undefined
+                : McpServer.keptByDeepMerge(`${part}.${key}`, oldPart?.[key], value);
+            if (kept) {
+                throw new Error(
+                    `Cannot replace ${part}.${key} of "${id}": its protected settings (passwords, keys) are hidden ` +
+                        `from this adapter, so the change is merged into the stored object, and that would keep ` +
+                        `${kept}. Give the whole value with all its old keys and at least as many list entries, ` +
+                        `or change it in admin`,
+                );
+            }
+        }
+    }
+
+    /**
+     * Where the deep merge of js-controller would keep a part of the old value that the new value has not: a key
+     * of an object or an element of a list behind its end. Undefined if the merge gives the new value.
+     *
+     * @param path path of the value, for the message
+     * @param oldValue the value as read
+     * @param newValue the given value
+     */
+    private static keptByDeepMerge(path: string, oldValue: unknown, newValue: unknown): string | undefined {
+        if (Array.isArray(newValue)) {
+            if (!Array.isArray(oldValue)) {
+                return undefined;
+            }
+            if (newValue.length < oldValue.length) {
+                return `${path}[${newValue.length}]`;
+            }
+            for (let i = 0; i < oldValue.length; i++) {
+                const kept = McpServer.keptByDeepMerge(`${path}[${i}]`, oldValue[i], newValue[i]);
+                if (kept) {
+                    return kept;
+                }
+            }
+            return undefined;
+        }
+        if (!McpServer.isPlainObject(newValue) || !McpServer.isPlainObject(oldValue)) {
+            return undefined;
+        }
+        for (const [key, value] of Object.entries(oldValue)) {
+            if (!(key in newValue)) {
+                return `${path}.${key}`;
+            }
+            const kept = McpServer.keptByDeepMerge(`${path}.${key}`, value, newValue[key]);
+            if (kept) {
+                return kept;
+            }
+        }
+        return undefined;
+    }
+
+    private static isPlainObject(value: unknown): value is Record<string, unknown> {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+
+    /**
+     * The given `native` with each new value of an `encryptedNative` field encrypted with the system secret, as
+     * admin stores it and the adapter expects it. A value that is the stored one stays: it is encrypted already
+     * (e.g. copied from `get_object`).
+     *
+     * @param existing the object as read
+     * @param native the given `native`
+     */
+    private encryptNative(existing: ioBroker.Object, native: Record<string, any>): Record<string, any> {
+        const fields = (existing as { encryptedNative?: unknown }).encryptedNative;
+        if (!Array.isArray(fields) || !fields.length) {
+            return native;
+        }
+        const result = { ...native };
+        for (const field of fields) {
+            const value = typeof field === 'string' ? result[field] : undefined;
+            if (typeof value === 'string' && value && value !== existing.native?.[field]) {
+                result[field] = this.adapter.encrypt(value);
+            }
+        }
+        return result;
     }
 
     /** Split a file path "<adapter>/<dir>/<file>" into adapter name and file name. */

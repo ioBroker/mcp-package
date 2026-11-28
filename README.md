@@ -227,7 +227,7 @@ Point your MCP client at:
 | `set_state`                 | Set the value of a state (value coerced to the state type); with `wait_ack` (seconds) it waits until the device confirms the command (`ack: true`) and returns the confirmed state — requires *Allow setting states*                                 |
 | `set_states`                | Set multiple states in one call (for scenes/group actions like "all lights off") — requires *Allow setting states*                                                                                                                                   |
 | `clear_notifications`       | Acknowledge system notifications, optionally of one scope/category/instance — requires *Allow setting states*                                                                                                                                        |
-| `set_object`                | Create/update an object (merges common/native) — requires *Allow object/file changes*                                                                                                                                                                |
+| `set_object`                | Create/update an object (merges common/native, each key replaced as a whole); keeps the protected settings (`protectedNative`) of instances and stores new values of `encryptedNative` fields encrypted — requires *Allow object/file changes*       |
 | `delete_object`             | Delete an object, optionally with all children — requires *Allow object/file changes*                                                                                                                                                                |
 | `delete_orphan_states`      | Delete states without object, given by their IDs or by patterns like `system.adapter.vis.0.*`; each state is checked again first, so a state with an object and the upload progress of an adapter are never deleted — requires *Allow object/file changes* |
 | `create_state`              | Create a new state object with type/role/unit/min/max and optional initial value — requires *Allow object/file changes*                                                                                                                              |
@@ -343,6 +343,11 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) `set_object` no longer deletes the protected settings of an instance (`protectedNative`, e.g. the login and password of cloud and iot): js-controller hides them from the adapter, and the object was written back without them. Such an object is now changed with `extendForeignObject`, which keeps them; a change that this merge cannot make (a shorter list, a nested key less) is refused with the reason instead of leaving old values behind
+* (@GermanBluefox) `set_object` stores a new value of an `encryptedNative` field (passwords) encrypted, as admin does. Before, it was stored in plain text, and the adapter could not decrypt it
+* (@GermanBluefox) `set_object` writes a changed object with the current user, adapter and time; before, `from`, `user` and `ts` of the last change were kept
+
 ### 1.10.0 (2026-11-07)
 * (@MarcoHe85) `get_object` returns an object that is too large for one answer in base64 parts (`offset`, `length`), checked with SHA-256 (`sha256`), for clients that get no download links
 * (@GermanBluefox) `get_script` returns a long source in parts (`offset`, `length`), like `read_file`
