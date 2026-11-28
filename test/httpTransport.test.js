@@ -105,6 +105,61 @@ describe('Streamable HTTP transport', () => {
         const post = await send('POST', sessionId, { jsonrpc: '2.0', id: 5, method: 'tools/list' });
         assert.equal(post.status, 404, post.text);
     });
+
+    describe('Sessions without requests', () => {
+        const HOUR = 60 * 60_000;
+
+        /**
+         * Wait until the condition is true
+         *
+         * @param condition checked every 10 ms
+         */
+        async function waitFor(condition) {
+            for (let i = 0; i < 200 && !condition(); i++) {
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            assert.ok(condition(), 'condition not reached within 2 s');
+        }
+
+        async function toolsList(sessionId) {
+            return send('POST', sessionId, { jsonrpc: '2.0', id: 6, method: 'tools/list' });
+        }
+
+        it('are closed after an hour, so that abandoned sessions do not fill the memory', async () => {
+            const sessionId = await initialize();
+            mcpServer.closeIdleSessions(Date.now() + HOUR + 1000);
+            assert.equal(mcpServer.sessions[sessionId], undefined, 'the session is still there');
+            assert.equal((await toolsList(sessionId)).status, 404);
+        });
+
+        it('are kept for an hour after the last request', async () => {
+            const sessionId = await initialize();
+            mcpServer.closeIdleSessions(Date.now() + HOUR - 60_000);
+            const list = await toolsList(sessionId);
+            assert.equal(list.status, 200, list.text);
+            // The request counts as activity again
+            mcpServer.closeIdleSessions(Date.now() + HOUR - 60_000);
+            assert.equal((await toolsList(sessionId)).status, 200);
+        });
+
+        it('are kept while the client holds the event stream open', async () => {
+            const sessionId = await initialize();
+            const stream = await fetch(url, {
+                headers: { accept: 'text/event-stream', 'mcp-session-id': sessionId },
+            });
+            assert.equal(stream.status, 200);
+            await waitFor(() => mcpServer.sessions[sessionId]?.openRequests === 1);
+
+            mcpServer.closeIdleSessions(Date.now() + 2 * HOUR);
+            const list = await toolsList(sessionId);
+            assert.equal(list.status, 200, list.text);
+
+            await stream.body.cancel();
+            await waitFor(() => mcpServer.sessions[sessionId]?.openRequests === 0);
+            mcpServer.closeIdleSessions(Date.now() + HOUR + 1000);
+            assert.equal((await toolsList(sessionId)).status, 404);
+        });
+    });
 });
 
 describe('User of the requests', () => {

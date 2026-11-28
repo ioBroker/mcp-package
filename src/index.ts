@@ -217,7 +217,18 @@ interface SessionContext {
     subscriptions: Set<string>;
     /** The ioBroker user that opened the session; all its requests run with this user's permissions. */
     user: `system.user.${string}`;
+    /** When the last request of the session started or ended (ms), for {@link SESSION_IDLE_TIMEOUT}. */
+    lastActivity: number;
+    /** Requests of the session that are still open, e.g. the event stream (GET) or a long tool call. */
+    openRequests: number;
 }
+
+/**
+ * A session without an open request is closed after this time without requests (ms). Many clients never end
+ * their sessions with DELETE; each session holds its own SDK server with all tools (about 0.5 MB), so without
+ * this the memory grows with every new session. A client that comes back gets `404` and starts a new session.
+ */
+const SESSION_IDLE_TIMEOUT = 60 * 60_000;
 
 /** URI prefix for the (non-standard, ioBroker-specific) log stream resource. */
 const LOG_URI_PREFIX = 'ioblog://';
@@ -369,6 +380,8 @@ export default class McpServer {
     private readonly app?: Express;
     /** Active sessions keyed by session id. */
     private readonly sessions: Record<string, SessionContext> = {};
+    /** Closes the idle sessions, started with the first session. */
+    private sessionTimer?: NodeJS.Timeout;
     /** Ref-count of adapter-level subscriptions across all sessions, keyed by "<type>:<address>" or "log". */
     private readonly subscriptionCounts: Record<string, number> = {};
     /** Recent log lines kept for `ioblog://` resource reads (filled while there are log subscribers). */
@@ -1001,8 +1014,33 @@ export default class McpServer {
         }
         if (!session) {
             this.sendSessionNotFound(res, sessionId);
+            return undefined;
         }
+        // The session is busy until the response ends: an open event stream or tool call keeps it alive
+        session.lastActivity = Date.now();
+        session.openRequests++;
+        res.once('close', () => {
+            session.openRequests--;
+            session.lastActivity = Date.now();
+        });
         return session;
+    }
+
+    /**
+     * Close the sessions without an open request that got no request for {@link SESSION_IDLE_TIMEOUT}.
+     *
+     * @param now the current time (ms)
+     */
+    private closeIdleSessions(now = Date.now()): void {
+        for (const [sid, session] of Object.entries(this.sessions)) {
+            if (!session.openRequests && now - session.lastActivity > SESSION_IDLE_TIMEOUT) {
+                this.adapter.log.debug(
+                    `MCP session ${sid} closed after ${SESSION_IDLE_TIMEOUT / 60_000} minutes without requests`,
+                );
+                // onclose of the transport removes the session and its subscriptions
+                session.transport.close().catch(e => this.adapter.log.debug(`Cannot close MCP session ${sid}: ${e}`));
+            }
+        }
     }
 
     /** Handle client -> server messages (initialize, tools/call, ...). */
@@ -1033,7 +1071,18 @@ export default class McpServer {
             transport = new StreamableHTTPServerTransport({
                 sessionIdGenerator: () => randomUUID(),
                 onsessioninitialized: (sid: string) => {
-                    this.sessions[sid] = { transport: transport!, server, subscriptions, user };
+                    this.sessions[sid] = {
+                        transport: transport!,
+                        server,
+                        subscriptions,
+                        user,
+                        lastActivity: Date.now(),
+                        openRequests: 0,
+                    };
+                    if (!this.sessionTimer) {
+                        this.sessionTimer = setInterval(() => this.closeIdleSessions(), 60_000);
+                        this.sessionTimer.unref?.();
+                    }
                     this.adapter.log.debug(`MCP session initialized: ${sid} (user ${user})`);
                 },
             });
@@ -5821,6 +5870,10 @@ export default class McpServer {
         if (this.transferTimer) {
             clearInterval(this.transferTimer);
             this.transferTimer = undefined;
+        }
+        if (this.sessionTimer) {
+            clearInterval(this.sessionTimer);
+            this.sessionTimer = undefined;
         }
         if (this.transferDir) {
             fs.rmSync(this.transferDir, { recursive: true, force: true });

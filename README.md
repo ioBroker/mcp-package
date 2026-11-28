@@ -190,6 +190,8 @@ their size.
 The MCP server is served at `POST/GET/DELETE /mcp` using the Streamable HTTP transport with per-session
 state (tracked via the `Mcp-Session-Id` header). Sessions live in memory: requests with an unknown session ID
 (e.g. after a restart of the adapter) are answered with `404 Not Found`, so the client starts a new session.
+A session that gets no request for an hour and has no open request (e.g. its event stream) is closed, because
+many clients never end their sessions with `DELETE`.
 Point your MCP client at:
 
 - standalone: `http(s)://<host>:<port>/mcp`
@@ -343,6 +345,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) Fixed: the memory grew with every new MCP session (about 0.5 MB each), because the sessions of clients that never end them with `DELETE` were kept forever; a session is now closed after an hour without requests
+
 ### 1.10.1 (2026-11-28)
 * (@GermanBluefox) `set_object` no longer deletes the protected settings of an instance (`protectedNative`, e.g. the login and password of cloud and iot): js-controller hides them from the adapter, and the object was written back without them. Such an object is now changed with `extendForeignObject`, which keeps them; a change that this merge cannot make (a shorter list, a nested key less) is refused with the reason instead of leaving old values behind
 * (@GermanBluefox) `set_object` stores a new value of an `encryptedNative` field (passwords) encrypted, as admin does. Before, it was stored in plain text, and the adapter could not decrypt it
