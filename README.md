@@ -354,6 +354,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) `search_adapter_repository`, `list_adapter_updates` and `upgrade_adapter` read the repositories of js-controller 8, which keeps the content of a repository as a gzipped file of `system.repositories.files` instead of in `json` of its entry in `system.repositories`. With js-controller 8 they found no adapter at all before
+
 ### 1.10.3 (2026-12-02)
 * (@GermanBluefox) Objects written over MCP carry `from` = `system.adapter.<instance>.mcp` and the user of the session, so the audit log shows that a change came from MCP
 * (@GermanBluefox) `add_instance`, `delete_instance`, `upgrade_adapter` and `install_package` send this `from` and the user with `cmdExec`, for the CLI to write them (needs a js-controller that supports it)
