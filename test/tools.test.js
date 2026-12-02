@@ -548,7 +548,20 @@ describe('writing tools', () => {
         ctx.objects['hue.0.light.state'].ts = 1;
         await callOk(ctx.mcp, 'set_object', { id: 'hue.0.light.state', obj: { common: { name: 'New' } } });
         const stored = ctx.objects['hue.0.light.state'];
-        assert.equal(stored.from, 'system.adapter.mcp.0');
+        assert.equal(stored.from, 'system.adapter.mcp.0.mcp');
+        assert.equal(stored.user, 'system.user.admin');
+        assert.ok(stored.ts > 1, 'the old timestamp was kept');
+    });
+
+    it('set_object marks a protected instance it merges into as written over MCP', async () => {
+        ctx.objects['system.adapter.cloud.0'] = { ...protectedInstance(), from: 'system.adapter.admin.0', ts: 1 };
+        await callOk(ctx.mcp, 'set_object', {
+            id: 'system.adapter.cloud.0',
+            obj: { native: { instance: 'web.1' } },
+        });
+        const stored = ctx.objects['system.adapter.cloud.0'];
+        assert.equal(stored.from, 'system.adapter.mcp.0.mcp');
+        assert.equal(stored.user, 'system.user.admin');
         assert.ok(stored.ts > 1, 'the old timestamp was kept');
     });
 
@@ -658,6 +671,25 @@ describe('writing tools', () => {
             obj: { type: 'state', common: { name: 'Fresh', type: 'string', role: 'state' }, native: {} },
         });
         assert.equal(ctx.objects['0_userdata.0.fresh'].common.name, 'Fresh');
+        assert.equal(ctx.objects['0_userdata.0.fresh'].from, 'system.adapter.mcp.0.mcp');
+    });
+
+    it('set_object does not take from and user of a new object from the client', async () => {
+        await callOk(ctx.mcp, 'set_object', {
+            id: '0_userdata.0.fresh',
+            obj: {
+                type: 'state',
+                common: { name: 'Fresh', type: 'string', role: 'state' },
+                native: {},
+                from: 'system.adapter.admin.0',
+                user: 'system.user.someone',
+                ts: 1,
+            },
+        });
+        const stored = ctx.objects['0_userdata.0.fresh'];
+        assert.equal(stored.from, 'system.adapter.mcp.0.mcp');
+        assert.equal(stored.user, 'system.user.admin');
+        assert.ok(stored.ts > 1, 'the given timestamp was kept');
     });
 
     it('delete_object removes an object and its children', async () => {
@@ -1142,6 +1174,24 @@ describe('instance control', () => {
 
         await callOk(ctx.mcp, 'set_log_level', { id: 'hue.0', level: 'warn', persistent: true });
         assert.equal(ctx.objects['system.adapter.hue.0'].common.loglevel, 'warn');
+    });
+
+    it('marks every change of the instance object as written over MCP, for the audit log', async () => {
+        const instance = ctx.objects['system.adapter.hue.0'];
+        const check = async (tool, args) => {
+            ctx.objects['system.adapter.hue.0'].from = 'system.adapter.admin.0';
+            ctx.objects['system.adapter.hue.0'].ts = 1;
+            await callOk(ctx.mcp, tool, args);
+            const stored = ctx.objects['system.adapter.hue.0'];
+            assert.equal(stored.from, 'system.adapter.mcp.0.mcp', tool);
+            assert.equal(stored.user, 'system.user.admin', tool);
+            assert.ok(stored.ts > 1, `${tool} kept the old timestamp`);
+        };
+        assert.ok(instance);
+        await check('stop_instance', { id: 'hue.0' });
+        await check('start_instance', { id: 'hue.0' });
+        await check('restart_instance', { id: 'hue.0' });
+        await check('set_log_level', { id: 'hue.0', level: 'warn', persistent: true });
     });
 
     it('refuses unknown or invalid instances', async () => {

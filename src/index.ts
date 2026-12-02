@@ -992,6 +992,37 @@ export default class McpServer {
     }
 
     /**
+     * Who wrote an object: the instance this server runs in with `.mcp` appended, e.g. `system.adapter.web.0.mcp`
+     * or `system.adapter.admin.0.mcp`, like the CLI writes `system.host.<host>.cli`. js-controller logs it in the
+     * audit log, so that a change made over MCP can be told apart from one made in admin or by the adapter.
+     */
+    private get objectFrom(): string {
+        return `system.adapter.${this.adapter.namespace}.mcp`;
+    }
+
+    /**
+     * `from`, `user` and `ts` of an object written now. js-controller sets them only if the object has none, so
+     * they are always given: an object read before, or one sent by the client, must not keep the old or a made-up
+     * author.
+     */
+    private writtenBy(): { from: string; user: `system.user.${string}`; ts: number } {
+        return { from: this.objectFrom, user: this.user, ts: Date.now() };
+    }
+
+    /** Create or overwrite an object as the user of the call, marked as written over MCP */
+    private async writeObject(id: string, obj: ioBroker.SettableObject): Promise<void> {
+        await this.adapter.setForeignObjectAsync(id, { ...obj, ...this.writtenBy() }, { user: this.user });
+    }
+
+    /**
+     * Merge a change into an object as the user of the call, marked as written over MCP. An empty change rewrites
+     * the object unchanged, which restarts an instance.
+     */
+    private async extendObject(id: string, change: ioBroker.PartialObject): Promise<void> {
+        await this.adapter.extendForeignObjectAsync(id, { ...change, ...this.writtenBy() }, { user: this.user });
+    }
+
+    /**
      * Process a request of a session with the permissions of the session's user. The SDK dispatches the
      * contained messages within this call, so every tool reached from here sees that user in {@link user}.
      */
@@ -4634,7 +4665,7 @@ export default class McpServer {
     private async setObject(id: string, obj: Partial<ioBroker.Object>): Promise<{ id: string }> {
         const existing = await this.adapter.getForeignObjectAsync(id, { user: this.user });
         if (!existing) {
-            await this.adapter.setForeignObjectAsync(id, obj as ioBroker.Object, { user: this.user });
+            await this.writeObject(id, obj as ioBroker.Object);
             return { id };
         }
         const native = obj.native ? this.encryptNative(existing, obj.native) : undefined;
@@ -4649,22 +4680,19 @@ export default class McpServer {
                 McpServer.assertDeepMergeReplaces(id, 'native', existing.native, native);
                 change.native = native;
             }
-            await this.adapter.extendForeignObjectAsync(id, change, { user: this.user });
+            await this.extendObject(id, change);
             return { id };
         }
 
-        const merged: ioBroker.Object & { from?: string; user?: string; ts?: number } = { ...existing };
+        // writeObject gives it the new from, user and ts
+        const merged: ioBroker.Object = { ...existing };
         if (obj.common) {
             merged.common = { ...existing.common, ...obj.common } as ioBroker.ObjectCommon;
         }
         if (native) {
             merged.native = { ...existing.native, ...native };
         }
-        // This call writes it now: js-controller sets them anew only if they are missing
-        delete merged.from;
-        delete merged.user;
-        delete merged.ts;
-        await this.adapter.setForeignObjectAsync(id, merged, { user: this.user });
+        await this.writeObject(id, merged);
         return { id };
     }
 
@@ -4851,7 +4879,7 @@ export default class McpServer {
         if (params.desc !== undefined) {
             common.desc = params.desc;
         }
-        await this.adapter.setForeignObjectAsync(params.id, { type: 'state', common, native: {} }, { user: this.user });
+        await this.writeObject(params.id, { type: 'state', common, native: {} });
         if (params.def !== undefined) {
             const coerced = McpServer.coerceValue(params.def, common.type);
             await this.adapter.setForeignStateAsync(params.id, coerced, true, { user: this.user });
@@ -4906,7 +4934,7 @@ export default class McpServer {
                 burstInterval: 0,
             },
         };
-        await this.adapter.setForeignObjectAsync(id, sceneObj, { user: this.user });
+        await this.writeObject(id, sceneObj);
         return { id, members: params.members.length };
     }
 
@@ -5171,7 +5199,7 @@ export default class McpServer {
         });
         for (const [instanceId, instance] of Object.entries(instances || {})) {
             if (instance?.common?.enabled) {
-                await this.adapter.extendForeignObjectAsync(instanceId, {}, { user: this.user });
+                await this.extendObject(instanceId, {});
                 restarted.push(instanceId.replace('system.adapter.', ''));
             }
         }
@@ -5196,7 +5224,7 @@ export default class McpServer {
         const instance = await this.getInstance(id);
         const changed = !!instance.obj.common.enabled !== enabled;
         if (changed) {
-            await this.adapter.extendForeignObjectAsync(instance.fullId, { common: { enabled } }, { user: this.user });
+            await this.extendObject(instance.fullId, { common: { enabled } });
         }
         return { id: instance.id, enabled, changed };
     }
@@ -5207,7 +5235,7 @@ export default class McpServer {
         if (!instance.obj.common.enabled) {
             throw new Error(`Instance "${instance.id}" is not enabled - start it instead`);
         }
-        await this.adapter.extendForeignObjectAsync(instance.fullId, {}, { user: this.user });
+        await this.extendObject(instance.fullId, {});
         return { id: instance.id, restarted: true };
     }
 
@@ -5222,11 +5250,7 @@ export default class McpServer {
     ): Promise<Record<string, unknown>> {
         const instance = await this.getInstance(id);
         if (persistent) {
-            await this.adapter.extendForeignObjectAsync(
-                instance.fullId,
-                { common: { loglevel: level } },
-                { user: this.user },
-            );
+            await this.extendObject(instance.fullId, { common: { loglevel: level } });
         } else {
             await this.adapter.setForeignStateAsync(`${instance.fullId}.logLevel`, level, false, {
                 user: this.user,
@@ -5480,7 +5504,7 @@ export default class McpServer {
             if (params.enabled !== undefined) {
                 common.enabled = params.enabled;
             }
-            await this.adapter.extendForeignObjectAsync(scriptId, { common }, { user: this.user });
+            await this.extendObject(scriptId, { common });
             return { id: scriptId, created: false };
         }
 
@@ -5490,38 +5514,30 @@ export default class McpServer {
         for (let i = 3; i < segments.length; i++) {
             const folderId = segments.slice(0, i).join('.');
             if (!(await this.adapter.getForeignObjectAsync(folderId, { user: this.user }))) {
-                await this.adapter.setForeignObjectAsync(
-                    folderId,
-                    { type: 'channel', common: { name: segments[i - 1] }, native: {} },
-                    { user: this.user },
-                );
+                await this.writeObject(folderId, { type: 'channel', common: { name: segments[i - 1] }, native: {} });
             }
         }
-        await this.adapter.setForeignObjectAsync(
-            scriptId,
-            {
-                type: 'script',
-                common: {
-                    name: params.name || segments[segments.length - 1],
-                    expert: true,
-                    engineType: params.engineType || 'Javascript/js',
-                    enabled: !!params.enabled,
-                    engine: `system.adapter.${engine}`,
-                    source: params.source,
-                    debug: false,
-                    verbose: false,
-                },
-                native: {},
-            } as unknown as ioBroker.ScriptObject,
-            { user: this.user },
-        );
+        await this.writeObject(scriptId, {
+            type: 'script',
+            common: {
+                name: params.name || segments[segments.length - 1],
+                expert: true,
+                engineType: params.engineType || 'Javascript/js',
+                enabled: !!params.enabled,
+                engine: `system.adapter.${engine}`,
+                source: params.source,
+                debug: false,
+                verbose: false,
+            },
+            native: {},
+        } as unknown as ioBroker.ScriptObject);
         return { id: scriptId, created: true };
     }
 
     /** Enable (start) or disable (stop) a script. */
     private async enableScript(id: string, enabled: boolean): Promise<Record<string, unknown>> {
         const script = await this.getScriptObject(id);
-        await this.adapter.extendForeignObjectAsync(script.id, { common: { enabled } }, { user: this.user });
+        await this.extendObject(script.id, { common: { enabled } });
         return { id: script.id, enabled };
     }
 
@@ -5637,11 +5653,7 @@ export default class McpServer {
         if (params.unit !== undefined || source.unit !== undefined) {
             common.unit = params.unit ?? source.unit;
         }
-        await this.adapter.setForeignObjectAsync(
-            id,
-            { type: 'state', common, native: {} } as unknown as ioBroker.StateObject,
-            { user: this.user },
-        );
+        await this.writeObject(id, { type: 'state', common, native: {} } as unknown as ioBroker.StateObject);
         return { id, target: params.target, ...(params.write_target ? { write_target: params.write_target } : {}) };
     }
 

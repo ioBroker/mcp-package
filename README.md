@@ -179,6 +179,14 @@ Every call of a changing tool is logged at info level with the user, the tool an
 the same details. Long values are shortened; file contents, script code and `send_to` payloads are replaced by
 their size.
 
+**Who changed an object**
+Every object the MCP server writes gets `from` = the instance it runs in with `.mcp` appended (e.g.
+`system.adapter.web.0.mcp`, like the CLI writes `system.host.<host>.cli`) and `user` = the user of the session,
+also when the client sends other values. So the audit log of js-controller and the object browser show that a change
+came over MCP. `add_instance`, `delete_instance`, `upgrade_adapter` and `install_package` run the ioBroker CLI
+on the host, whose changes carry `system.host.<host>.cli`; a deleted object has no author, and state values keep
+`from` of the instance.
+
 ### SSL/TLS Configuration
 - **Enable HTTPS**: Enable HTTPS/SSL for secure connections
 - **Public Certificate**: Path to the public certificate file
@@ -345,6 +353,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) Objects written over MCP carry `from` = `system.adapter.<instance>.mcp` and the user of the session, so the audit log shows that a change came from MCP
+
 ### 1.10.2 (2026-11-28)
 * (@GermanBluefox) Fixed: the memory grew with every new MCP session (about 0.5 MB each), because the sessions of clients that never end them with `DELETE` were kept forever; a session is now closed after an hour without requests
 
