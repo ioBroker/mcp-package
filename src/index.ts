@@ -8,6 +8,8 @@ import nodePath from 'node:path';
 import type { Server as HttpServer } from 'node:http';
 import type { Server as HttpsServer } from 'node:https';
 import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { gunzip as gunzipCallback } from 'node:zlib';
 import { z } from 'zod';
 import express, { type Express, type Request, type RequestHandler, type Response, type NextFunction } from 'express';
 
@@ -60,6 +62,32 @@ const AGG_MAP: Record<string, ioBroker.GetHistoryOptions['aggregate']> = {
     integral: 'integral',
 };
 const WEB_EXTENSION_PREFIX = 'mcp/';
+
+/**
+ * The meta object whose files hold the content of the adapter repositories, since js-controller 8 (feature
+ * `CONTROLLER_REPOSITORY_FILES`). The entry of a repository in `system.repositories` names its file in `file`.
+ */
+const REPOSITORY_FILES_ID = 'system.repositories.files';
+
+/** An entry of `native.repositories` of `system.repositories`, in the format of js-controller 7 or 8 */
+type RepositoryEntry = {
+    link?: string;
+    /** js-controller 7: the content; js-controller 8: always null */
+    json?: Record<string, any> | null;
+    /** js-controller 8: name of the gzipped file of `system.repositories.files` with the content */
+    file?: string;
+};
+
+const gunzip = promisify(gunzipCallback);
+
+/**
+ * Whether the repository was read: js-controller 7 has its content in `json`, js-controller 8 in a file
+ *
+ * @param entry the entry of the repository in `system.repositories`
+ */
+function isRepositoryRead(entry: RepositoryEntry | undefined): boolean {
+    return !!entry && typeof entry === 'object' && !!(entry.json || entry.file);
+}
 /** Arguments of tool calls whose values are not written to the log, besides file contents (may hold secrets). */
 const LOG_HIDDEN_ARGS: Record<string, string[]> = {
     send_to: ['message'],
@@ -5357,18 +5385,20 @@ export default class McpServer {
      */
     private async getRepositoryJson(): Promise<Record<string, any>> {
         const reposObj = await this.adapter.getForeignObjectAsync('system.repositories', { user: this.user });
-        const repositories = (reposObj?.native?.repositories || {}) as Record<string, { json?: Record<string, any> }>;
+        const repositories = (reposObj?.native?.repositories || {}) as Record<string, RepositoryEntry>;
 
         const sysCfg = await this.adapter.getForeignObjectAsync('system.config', { user: this.user });
         const active = sysCfg?.common?.activeRepo;
         const activeNames = Array.isArray(active) ? active : active ? [active] : [];
 
-        const activeWithJson = activeNames.filter(name => repositories[name]?.json);
+        const activeRead = activeNames.filter(name => isRepositoryRead(repositories[name]));
         const sources = (
-            activeWithJson.length ? activeWithJson.map(name => repositories[name]) : Object.values(repositories)
-        )
-            .map(repo => repo?.json)
-            .filter((j): j is Record<string, any> => !!j);
+            await Promise.all(
+                (activeRead.length ? activeRead.map(name => repositories[name]) : Object.values(repositories)).map(
+                    repo => this.readRepositoryContent(repo),
+                ),
+            )
+        ).filter((j): j is Record<string, any> => !!j);
         const json: Record<string, any> = {};
         for (const src of sources) {
             for (const key of Object.keys(src)) {
@@ -5378,6 +5408,37 @@ export default class McpServer {
             }
         }
         return json;
+    }
+
+    /**
+     * The content of one repository. js-controller 7 keeps it in `json` of its entry in `system.repositories`;
+     * js-controller 8 keeps it as a gzipped file of `system.repositories.files`, named in `file` of the entry,
+     * and `json` stays `null`.
+     *
+     * @param entry the entry of the repository in `system.repositories`
+     * @returns the content, or null if the repository was not read yet or its file cannot be read
+     */
+    private async readRepositoryContent(entry: RepositoryEntry | undefined): Promise<Record<string, any> | null> {
+        if (!entry || typeof entry !== 'object') {
+            return null;
+        }
+        if (entry.json) {
+            return entry.json;
+        }
+        if (!entry.file) {
+            return null;
+        }
+        try {
+            const { file } = await this.adapter.readFileAsync(REPOSITORY_FILES_ID, entry.file, { user: this.user });
+            if (!file) {
+                return null;
+            }
+            const buffer = typeof file === 'string' ? Buffer.from(file, 'binary') : file;
+            return JSON.parse((await gunzip(buffer)).toString('utf8'));
+        } catch (e) {
+            this.adapter.log.debug(`Cannot read the repository file "${entry.file}": ${(e as Error).message}`);
+            return null;
+        }
     }
 
     /** Read the current notifications of one or all hosts, one entry per category and instance. */

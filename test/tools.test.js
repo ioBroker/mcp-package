@@ -4,6 +4,7 @@
  */
 const assert = require('node:assert/strict');
 const net = require('node:net');
+const zlib = require('node:zlib');
 const { McpServer } = require('../build/index.js');
 const { createMockAdapter } = require('./mockAdapter');
 const { startMcp, call, callOk } = require('./helpers');
@@ -284,6 +285,47 @@ describe('reading tools', () => {
 
         const all = await callOk(ctx.mcp, 'search_adapter_repository', { query: '' });
         assert.ok(!all.adapters.some(one => one.name.startsWith('_')), 'repo meta keys leaked into the result');
+    });
+
+    it('search_adapter_repository reads the repository file of js-controller 8', async () => {
+        const stable = ctx.objects['system.repositories'].native.repositories.stable;
+        // js-controller 8 keeps the content as a gzipped file, `json` stays null
+        ctx.files['system.repositories.files'] = { 'stable.json.gz': zlib.gzipSync(JSON.stringify(stable.json)) };
+        ctx.objects['system.repositories'].native.repositories.stable = {
+            link: 'http://x',
+            json: null,
+            file: 'stable.json.gz',
+            repoInfo: { stable: true },
+        };
+
+        const data = await callOk(ctx.mcp, 'search_adapter_repository', { query: 'hue' });
+        assert.deepEqual(
+            data.adapters.map(one => one.name),
+            ['hue'],
+        );
+
+        ctx.objects['system.adapter.hue'] = {
+            _id: 'system.adapter.hue',
+            type: 'adapter',
+            common: { name: 'hue', version: '3.8.0' },
+            native: {},
+        };
+        const updates = await callOk(ctx.mcp, 'list_adapter_updates', {});
+        assert.deepEqual(
+            updates.updates.map(one => [one.name, one.available]),
+            [['hue', '3.9.0']],
+        );
+    });
+
+    it('search_adapter_repository finds nothing if the repository file is missing', async () => {
+        ctx.objects['system.repositories'].native.repositories.stable = {
+            link: 'http://x',
+            json: null,
+            file: 'stable.json.gz',
+        };
+
+        const data = await callOk(ctx.mcp, 'search_adapter_repository', { query: 'hue' });
+        assert.deepEqual(data.adapters, []);
     });
 
     it('list_rooms returns members with metadata', async () => {
