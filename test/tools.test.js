@@ -1233,6 +1233,9 @@ describe('adapter management', () => {
     it('add_instance runs "iobroker add" on the host', async () => {
         const data = await callOk(ctx.mcp, 'add_instance', { adapter: 'zigbee', instance: 1 });
         assert.equal(ctx.cmdExec.sent[0].data, 'add zigbee 1 --host testhost');
+        // who asked for it, for the CLI to write as the author of what it changes
+        assert.equal(ctx.cmdExec.sent[0].from, 'system.adapter.mcp.0.mcp');
+        assert.equal(ctx.cmdExec.sent[0].user, 'system.user.admin');
         assert.equal(data.success, true);
 
         const result = await call(ctx.mcp, 'add_instance', { adapter: 'hue', instance: 0 });

@@ -184,7 +184,8 @@ Every object the MCP server writes gets `from` = the instance it runs in with `.
 `system.adapter.web.0.mcp`, like the CLI writes `system.host.<host>.cli`) and `user` = the user of the session,
 also when the client sends other values. So the audit log of js-controller and the object browser show that a change
 came over MCP. `add_instance`, `delete_instance`, `upgrade_adapter` and `install_package` run the ioBroker CLI
-on the host, whose changes carry `system.host.<host>.cli`; a deleted object has no author, and state values keep
+on the host: they send the same `from` and `user` with `cmdExec`, and a js-controller that supports it lets the CLI
+write them (an older one writes `system.host.<host>.cli`). A deleted object has no author, and state values keep
 `from` of the instance.
 
 ### SSL/TLS Configuration
@@ -355,6 +356,7 @@ client calls it and its result is verified:
 -->
 ### **WORK IN PROGRESS**
 * (@GermanBluefox) Objects written over MCP carry `from` = `system.adapter.<instance>.mcp` and the user of the session, so the audit log shows that a change came from MCP
+* (@GermanBluefox) `add_instance`, `delete_instance`, `upgrade_adapter` and `install_package` send this `from` and the user with `cmdExec`, for the CLI to write them (needs a js-controller that supports it)
 
 ### 1.10.2 (2026-11-28)
 * (@GermanBluefox) Fixed: the memory grew with every new MCP session (about 0.5 MB each), because the sessions of clients that never end them with `DELETE` were kept forever; a session is now closed after an hour without requests

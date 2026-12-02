@@ -5156,7 +5156,15 @@ export default class McpServer {
                     resolve(code);
                 },
             });
-            this.adapter.sendToHost(`system.host.${host}`, 'cmdExec', { data: command, id, files });
+            // from and user: a js-controller that knows them lets the CLI write them as the author of what it
+            // changes, so that the audit log shows that the command came over MCP; an older one ignores them
+            this.adapter.sendToHost(`system.host.${host}`, 'cmdExec', {
+                data: command,
+                id,
+                files,
+                from: this.objectFrom,
+                user: this.user,
+            });
         });
 
         return {
