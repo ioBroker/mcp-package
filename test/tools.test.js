@@ -1404,6 +1404,39 @@ describe('scripts', () => {
         assert.equal(data.source, 'log("on");');
     });
 
+    it('scriptId keeps full ids of scripts in the root folder', () => {
+        assert.equal(McpServer.scriptId('script.js.MyScript'), 'script.js.MyScript');
+        assert.equal(McpServer.scriptId('MyScript'), 'script.js.common.MyScript');
+        assert.equal(McpServer.scriptId('common.MyScript'), 'script.js.common.MyScript');
+        assert.equal(McpServer.scriptId('folder.MyScript'), 'script.js.folder.MyScript');
+        assert.equal(McpServer.scriptId('script.js.common.MyScript'), 'script.js.common.MyScript');
+        assert.throws(() => McpServer.scriptId('script.js.'), /Invalid script id/);
+    });
+
+    it('get_script and set_script address a script in the root folder by its full id', async () => {
+        ctx.objects['script.js.Test'] = {
+            _id: 'script.js.Test',
+            type: 'script',
+            common: { name: 'Test', engineType: 'Javascript/js', enabled: true, source: 'log("root");' },
+            native: {},
+        };
+        const script = await callOk(ctx.mcp, 'get_script', { id: 'script.js.Test' });
+        assert.equal(script.id, 'script.js.Test');
+        assert.equal(script.source, 'log("root");');
+
+        const data = await callOk(ctx.mcp, 'set_script', { id: 'script.js.Test', source: 'log("changed");' });
+        assert.deepEqual(data, { id: 'script.js.Test', created: false });
+        assert.equal(ctx.objects['script.js.Test'].common.source, 'log("changed");');
+        assert.equal(ctx.objects['script.js.common.Test'], undefined);
+    });
+
+    it('set_script with a bare name creates the script in the common folder', async () => {
+        const data = await callOk(ctx.mcp, 'set_script', { id: 'Test', source: 'log(1);' });
+        assert.deepEqual(data, { id: 'script.js.common.Test', created: true });
+        assert.equal(ctx.objects['script.js.common.Test'].common.source, 'log(1);');
+        assert.equal(ctx.objects['script.js.Test'], undefined);
+    });
+
     it('set_script creates a disabled script with its folders', async () => {
         const data = await callOk(ctx.mcp, 'set_script', { id: 'garden.water pump', source: 'log(1);' });
         assert.deepEqual(data, { id: 'script.js.garden.water_pump', created: true });
