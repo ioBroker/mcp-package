@@ -367,7 +367,7 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 1.11.0 (2026-12-05)
 * (@GermanBluefox) States `info.sessions`, `info.lastRequest` and `info.clients` show open sessions and the last access (ioBroker/ioBroker.admin#3783)
 
 ### 1.10.4 (2026-12-02)
