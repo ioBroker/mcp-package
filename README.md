@@ -329,8 +329,21 @@ tools rather than as subscribable resources.)
 ### Health endpoints (non-MCP)
 
 - `GET /` - Basic server information
-- `GET /status` - Server status, uptime and active session count
+- `GET /status` - Server status, uptime, active session count and the time of the last access
 - `GET /api/info` - Adapter information
+
+### Activity states
+
+The server reports who uses it in states of the mcp instance, also when it runs as a web extension
+(the embedded endpoint of admin writes them to `admin.<n>.info.mcp`):
+
+- `mcp.<n>.info.sessions` - number of open MCP sessions. A session is closed after an hour without requests,
+  because many clients never end it.
+- `mcp.<n>.info.lastRequest` - time of the last access (ms): a tool call, a resource read or subscription or a
+  prompt. Listing the tools does not count: many clients do that whenever they start.
+- `mcp.<n>.info.clients` - the open sessions as JSON: `[{ user, client, version, since, lastRequest }]`.
+
+The states are written at most every 10 seconds; opening and closing a session are written at once.
 
 ## Development
 
@@ -354,6 +367,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) States `info.sessions`, `info.lastRequest` and `info.clients` show open sessions and the last access (ioBroker/ioBroker.admin#3783)
+
 ### 1.10.4 (2026-12-02)
 * (@GermanBluefox) `search_adapter_repository`, `list_adapter_updates` and `upgrade_adapter` read the repositories of js-controller 8, which keeps the content of a repository as a gzipped file of `system.repositories.files` instead of in `json` of its entry in `system.repositories`. With js-controller 8 they found no adapter at all before
 

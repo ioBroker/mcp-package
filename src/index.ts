@@ -249,6 +249,31 @@ interface SessionContext {
     lastActivity: number;
     /** Requests of the session that are still open, e.g. the event stream (GET) or a long tool call. */
     openRequests: number;
+    /** The MCP client as it introduced itself in `initialize`: `title` or `name` of its `clientInfo` */
+    client: string;
+    /** The version of the MCP client from `clientInfo` */
+    clientVersion?: string;
+    /** When the session was opened (ms) */
+    since: number;
+    /** When the client last accessed ioBroker, see {@link ACCESS_METHODS} (ms); null if not yet */
+    lastRequest: number | null;
+}
+
+/**
+ * An open session as written to the state `<prefix>.clients` (JSON array), see the option `activityStates`
+ * of {@link McpServer}.
+ */
+export interface McpClientInfo {
+    /** The ioBroker user of the session, without `system.user.`, e.g. `admin` */
+    user: string;
+    /** The MCP client as it introduced itself, e.g. `claude-ai` or `Claude Code` */
+    client: string;
+    /** The version of the MCP client, if it gave one */
+    version?: string;
+    /** When the session was opened (ms) */
+    since: number;
+    /** When the client last called a tool, read or subscribed a resource or got a prompt (ms); null if not yet */
+    lastRequest: number | null;
 }
 
 /**
@@ -257,6 +282,16 @@ interface SessionContext {
  * this the memory grows with every new session. A client that comes back gets `404` and starts a new session.
  */
 const SESSION_IDLE_TIMEOUT = 60 * 60_000;
+
+/**
+ * The requests that access ioBroker and so count for `lastRequest`. Not the ones every client sends on its own
+ * when it connects or stays connected (`initialize`, `tools/list`, `ping`, notifications): Claude Code, for
+ * example, connects to all its MCP servers at its start, whether it uses them or not.
+ */
+const ACCESS_METHODS = new Set(['tools/call', 'resources/read', 'resources/subscribe', 'prompts/get']);
+
+/** The activity states are written at most this often (ms); opening and closing a session are written at once. */
+const ACTIVITY_WRITE_INTERVAL = 10_000;
 
 /** URI prefix for the (non-standard, ioBroker-specific) log stream resource. */
 const LOG_URI_PREFIX = 'ioblog://';
@@ -410,6 +445,23 @@ export default class McpServer {
     private readonly sessions: Record<string, SessionContext> = {};
     /** Closes the idle sessions, started with the first session. */
     private sessionTimer?: NodeJS.Timeout;
+    /**
+     * Where the sessions and the last access are reported: `<prefix>.sessions`, `<prefix>.lastRequest` and
+     * `<prefix>.clients`. Undefined: not reported, e.g. in embedded in-process mode.
+     */
+    private readonly activityPrefix?: string;
+    /** The pending write of the activity states. */
+    private activityTimer?: NodeJS.Timeout;
+    /** When the activity states were written last (ms). */
+    private activityWritten = 0;
+    /** When any client last accessed ioBroker (ms), see {@link ACCESS_METHODS}. */
+    private lastRequest?: number;
+    /** The value of {@link lastRequest} that was written last. */
+    private lastRequestWritten?: number;
+    /** The writes of the activity states, one after the other; starts with the creation of their objects. */
+    private activityQueue: Promise<void> = Promise.resolve();
+    /** Set by {@link unload}: closing the sessions must not write the states any more. */
+    private unloaded = false;
     /** Ref-count of adapter-level subscriptions across all sessions, keyed by "<type>:<address>" or "log". */
     private readonly subscriptionCounts: Record<string, number> = {};
     /** Recent log lines kept for `ioblog://` resource reads (filled while there are log subscribers). */
@@ -472,6 +524,12 @@ export default class McpServer {
             defaultUser?: string;
             auth?: boolean;
             language?: ioBroker.Languages;
+            /**
+             * Where to report the open sessions and the last access of a client: `<prefix>.sessions`,
+             * `<prefix>.lastRequest` and `<prefix>.clients`, e.g. `admin.0.info.mcp`; `false` for nowhere. Default:
+             * `info` of the mcp instance, e.g. `mcp.0.info`, also as a web extension. Only with an HTTP endpoint.
+             */
+            activityStates?: string | false;
         } & Partial<McpPermissions>,
         adapter: ioBroker.Adapter,
         instanceSettings: ioBroker.InstanceObject | null,
@@ -479,6 +537,9 @@ export default class McpServer {
     ) {
         this.app = app;
         this.adapter = adapter;
+        if (app) {
+            this.activityPrefix = McpServer.getActivityPrefix(webSettings.activityStates, adapter, instanceSettings);
+        }
         // Clone the source config so we never mutate the host adapter's config object — important in
         // embedded in-process mode, where `adapter` is a foreign adapter (e.g. admin), not mcp itself.
         this.config = {
@@ -572,6 +633,169 @@ export default class McpServer {
         // Wire HTTP routes only when we own/share an Express app. In embedded in-process mode (no app)
         // the server is reached over an in-memory transport instead, see createInProcessServer().
         this.initRoutes();
+
+        if (this.activityPrefix) {
+            this.activityQueue = this.createActivityStates(this.activityPrefix);
+            // After a restart no session is open any more
+            this.scheduleActivityWrite(true);
+        }
+    }
+
+    /**
+     * Where to report the sessions and the last access: the prefix given by the host, otherwise `info` of the mcp
+     * instance - the one whose settings a web extension gets, or the adapter itself in standalone mode.
+     *
+     * @param option the option `activityStates` of the host
+     * @param adapter the adapter this server runs in
+     * @param instanceSettings the mcp instance object as a web extension, otherwise null
+     */
+    private static getActivityPrefix(
+        option: string | false | undefined,
+        adapter: ioBroker.Adapter,
+        instanceSettings: ioBroker.InstanceObject | null,
+    ): string | undefined {
+        if (option !== undefined) {
+            return option || undefined;
+        }
+        if (!instanceSettings) {
+            return `${adapter.namespace}.info`;
+        }
+        // admin passes a made-up instance object without an instance number for its own endpoint
+        const instance = instanceSettings._id?.match(/^system\.adapter\.([^.]+\.\d+)$/);
+        return instance ? `${instance[1]}.info` : undefined;
+    }
+
+    /**
+     * Create the objects of the activity states if they are missing. As a web extension they belong to the mcp
+     * instance, not to the web instance this server runs in.
+     *
+     * @param prefix the ID of the channel of the states
+     */
+    private async createActivityStates(prefix: string): Promise<void> {
+        const states: Record<string, ioBroker.StateCommon> = {
+            sessions: {
+                name: 'Open MCP sessions',
+                type: 'number',
+                role: 'value',
+                read: true,
+                write: false,
+                def: 0,
+            },
+            lastRequest: {
+                name: 'Last access of an MCP client (tool call, resource or prompt)',
+                type: 'number',
+                role: 'date',
+                read: true,
+                write: false,
+            },
+            clients: {
+                name: 'Open MCP sessions: user, client and last access',
+                type: 'string',
+                role: 'json',
+                read: true,
+                write: false,
+                def: '[]',
+            },
+        };
+        try {
+            await this.adapter.setForeignObjectNotExistsAsync(prefix, {
+                type: 'channel',
+                common: { name: 'MCP server' },
+                native: {},
+            });
+            for (const [name, common] of Object.entries(states)) {
+                await this.adapter.setForeignObjectNotExistsAsync(`${prefix}.${name}`, {
+                    type: 'state',
+                    common,
+                    native: {},
+                });
+            }
+        } catch (e) {
+            this.adapter.log.warn(`Cannot create the MCP activity states in ${prefix}: ${e}`);
+        }
+    }
+
+    /**
+     * Write the activity states: at once for an opened or closed session, otherwise at most every
+     * {@link ACTIVITY_WRITE_INTERVAL}, so that a client calling many tools does not write a state for each call.
+     *
+     * @param immediate write without waiting for the interval
+     */
+    private scheduleActivityWrite(immediate = false): void {
+        if (!this.activityPrefix || this.unloaded) {
+            return;
+        }
+        if (this.activityTimer) {
+            if (!immediate) {
+                // The pending write takes the newest values
+                return;
+            }
+            clearTimeout(this.activityTimer);
+        }
+        const delay = immediate ? 0 : Math.max(0, this.activityWritten + ACTIVITY_WRITE_INTERVAL - Date.now());
+        this.activityTimer = setTimeout(() => {
+            this.activityTimer = undefined;
+            // One write after the other, so that an older one cannot overwrite a newer one
+            this.activityQueue = this.activityQueue.then(() => this.writeActivity());
+        }, delay);
+        this.activityTimer.unref?.();
+    }
+
+    /** Write the open sessions and the last access to the activity states. */
+    private async writeActivity(): Promise<void> {
+        const prefix = this.activityPrefix;
+        if (!prefix || this.unloaded) {
+            return;
+        }
+        this.activityWritten = Date.now();
+        const sessions = Object.values(this.sessions);
+        const clients: McpClientInfo[] = sessions.map(session => ({
+            user: session.user.replace(/^system\.user\./, ''),
+            client: session.client,
+            ...(session.clientVersion ? { version: session.clientVersion } : {}),
+            since: session.since,
+            lastRequest: session.lastRequest,
+        }));
+        const values: [string, number | string][] = [
+            ['sessions', sessions.length],
+            ['clients', JSON.stringify(clients)],
+        ];
+        if (this.lastRequest !== undefined && this.lastRequest !== this.lastRequestWritten) {
+            this.lastRequestWritten = this.lastRequest;
+            values.push(['lastRequest', this.lastRequest]);
+        }
+        try {
+            for (const [name, value] of values) {
+                // unload() has written the final values meanwhile
+                if (this.unloaded) {
+                    return;
+                }
+                await this.adapter.setForeignStateAsync(`${prefix}.${name}`, value, true);
+            }
+        } catch (e) {
+            this.adapter.log.debug(`Cannot write the MCP activity states in ${prefix}: ${e}`);
+        }
+    }
+
+    /**
+     * Note the time if the client accesses ioBroker with this request, see {@link ACCESS_METHODS}.
+     *
+     * @param session the session of the request
+     * @param body the JSON-RPC message or batch of messages of the request
+     */
+    private noteAccess(session: SessionContext, body: unknown): void {
+        const messages: unknown[] = Array.isArray(body) ? body : [body];
+        const access = messages.some(
+            message =>
+                !!message &&
+                typeof message === 'object' &&
+                ACCESS_METHODS.has((message as { method?: unknown }).method as string),
+        );
+        if (access) {
+            session.lastRequest = Date.now();
+            this.lastRequest = session.lastRequest;
+            this.scheduleActivityWrite();
+        }
     }
 
     /**
@@ -667,6 +891,7 @@ export default class McpServer {
                 uptime: process.uptime(),
                 timestamp: Date.now(),
                 sessions: Object.keys(this.sessions).length,
+                lastRequest: this.lastRequest ?? null,
             });
         });
 
@@ -1109,10 +1334,12 @@ export default class McpServer {
         let transport: StreamableHTTPServerTransport | undefined;
 
         if (sessionId) {
-            transport = this.getSession(req, res, sessionId)?.transport;
-            if (!transport) {
+            const session = this.getSession(req, res, sessionId);
+            if (!session) {
                 return;
             }
+            transport = session.transport;
+            this.noteAccess(session, req.body);
         } else {
             // No session yet: only an "initialize" request may create one.
             if (!isInitializeRequest(req.body)) {
@@ -1126,6 +1353,10 @@ export default class McpServer {
 
             const subscriptions = new Set<string>();
             const server = this.createServer(subscriptions, this.getBaseUrl(req));
+            // The client names itself; it is shown to the user, so only a short text
+            const clientInfo = req.body.params.clientInfo;
+            const client = String(clientInfo?.title || clientInfo?.name || '').slice(0, 100);
+            const clientVersion = clientInfo?.version ? String(clientInfo.version).slice(0, 50) : undefined;
 
             transport = new StreamableHTTPServerTransport({
                 sessionIdGenerator: () => randomUUID(),
@@ -1137,12 +1368,17 @@ export default class McpServer {
                         user,
                         lastActivity: Date.now(),
                         openRequests: 0,
+                        client,
+                        clientVersion,
+                        since: Date.now(),
+                        lastRequest: null,
                     };
                     if (!this.sessionTimer) {
                         this.sessionTimer = setInterval(() => this.closeIdleSessions(), 60_000);
                         this.sessionTimer.unref?.();
                     }
-                    this.adapter.log.debug(`MCP session initialized: ${sid} (user ${user})`);
+                    this.adapter.log.debug(`MCP session initialized: ${sid} (user ${user}, client ${client})`);
+                    this.scheduleActivityWrite(true);
                 },
             });
 
@@ -1152,6 +1388,7 @@ export default class McpServer {
                     void this.cleanupSession(this.sessions[sid]);
                     delete this.sessions[sid];
                     this.adapter.log.debug(`MCP session closed: ${sid}`);
+                    this.scheduleActivityWrite(true);
                 }
             };
 
@@ -5960,6 +6197,26 @@ export default class McpServer {
             fs.rmSync(this.transferDir, { recursive: true, force: true });
             this.transferDir = undefined;
             this.transfers.clear();
+        }
+        this.unloaded = true;
+        if (this.activityTimer) {
+            clearTimeout(this.activityTimer);
+            this.activityTimer = undefined;
+        }
+        if (this.activityPrefix) {
+            // The sessions end with the server. Written at once: the host adapter stops right after this.
+            const values: [string, number | string][] = [
+                ['sessions', 0],
+                ['clients', '[]'],
+            ];
+            if (this.lastRequest !== undefined && this.lastRequest !== this.lastRequestWritten) {
+                values.push(['lastRequest', this.lastRequest]);
+            }
+            for (const [name, value] of values) {
+                this.adapter
+                    .setForeignStateAsync(`${this.activityPrefix}.${name}`, value, true)
+                    .catch(e => this.adapter.log.debug(`Cannot write ${this.activityPrefix}.${name}: ${e}`));
+            }
         }
         for (const session of Object.values(this.sessions)) {
             try {

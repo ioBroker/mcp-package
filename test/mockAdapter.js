@@ -377,6 +377,9 @@ function createMockAdapter() {
             objects[id] = stored;
             return Promise.resolve({ id });
         },
+        setForeignObjectNotExistsAsync(id, obj, options) {
+            return objects[id] ? Promise.resolve() : adapter.setForeignObjectAsync(id, obj, options);
+        },
         delForeignObjectAsync(id, options) {
             delete objects[id];
             if (options && options.recursive) {
