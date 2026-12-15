@@ -7,7 +7,7 @@ const net = require('node:net');
 const zlib = require('node:zlib');
 const { McpServer } = require('../build/index.js');
 const { createMockAdapter } = require('./mockAdapter');
-const { startMcp, call, callOk } = require('./helpers');
+const { startMcp, call, callOk, useTempFolder } = require('./helpers');
 
 /** A self-signed certificate that was valid in January 2020 */
 const EXPIRED_CERTIFICATE = [
@@ -1191,15 +1191,34 @@ describe('input validation', () => {
 });
 
 describe('install_package', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
     let ctx;
+    let temp;
 
     beforeEach(async () => {
+        temp = useTempFolder('install');
         ctx = await startMcp();
     });
 
     afterEach(async () => {
         await ctx.mcp.close();
+        temp.restore();
     });
+
+    /** Read the package the command refers to by its path while the host is installing it */
+    function readPackageOnInstall() {
+        const read = { content: undefined };
+        const send = ctx.adapter.sendToHost;
+        ctx.adapter.sendToHost = (host, command, message, callback) => {
+            if (command === 'cmdExec') {
+                read.file = message.data.split(' ')[1];
+                read.content = fs.readFileSync(read.file, 'utf8');
+            }
+            return send(host, command, message, callback);
+        };
+        return read;
+    }
 
     it('installs from npm on the own host and restarts enabled instances', async () => {
         ctx.objects['system.adapter.hue.0'] = {
@@ -1255,27 +1274,75 @@ describe('install_package', () => {
         assert.equal(data.instances[1].alive, undefined);
     });
 
-    it('sends a .tgz from the file storage along with the command', async () => {
+    it('gives a .tgz from the file storage to the own host by its path', async () => {
         ctx.files['0_userdata.0']['dev/iobroker.hue-3.9.1.tgz'] = Buffer.from('tgz-data');
+        const read = readPackageOnInstall();
         const data = await callOk(ctx.mcp, 'install_package', {
             file_path: '0_userdata.0/dev/iobroker.hue-3.9.1.tgz',
             debug: true,
         });
         const sent = ctx.cmdExec.sent[0];
-        assert.equal(sent.data, 'url iobroker.hue-3.9.1.tgz --host testhost --debug');
-        assert.deepEqual(sent.files, [
-            { name: 'iobroker.hue-3.9.1.tgz', file: Buffer.from('tgz-data').toString('base64') },
-        ]);
+        assert.equal(sent.data, `url ${read.file} --host testhost --debug`);
+        assert.equal(path.basename(read.file), 'iobroker.hue-3.9.1.tgz');
+        assert.ok(read.file.startsWith(temp.folder), read.file);
+        assert.equal(read.content, 'tgz-data');
+        assert.equal(sent.files, undefined, 'the file went through the states database');
+        assert.equal(fs.existsSync(read.file), false, 'the copy was kept after the installation');
         assert.equal(data.adapter, 'hue');
     });
 
     it('accepts an inline base64 .tgz', async () => {
+        const read = readPackageOnInstall();
         await callOk(ctx.mcp, 'install_package', {
             file_name: 'my adapter.tgz',
             file_content: Buffer.from('x').toString('base64'),
         });
-        assert.equal(ctx.cmdExec.sent[0].data, 'url my_adapter.tgz --host testhost');
-        assert.equal(ctx.cmdExec.sent[0].files[0].name, 'my_adapter.tgz');
+        assert.equal(path.basename(read.file), 'my_adapter.tgz');
+        assert.equal(read.content, 'x');
+    });
+
+    it('sends a .tgz to another host along with the command', async () => {
+        ctx.objects['system.host.other'] = { _id: 'system.host.other', type: 'host', common: {}, native: {} };
+        ctx.files['0_userdata.0']['dev/iobroker.hue-3.9.1.tgz'] = Buffer.from('tgz-data');
+        await callOk(ctx.mcp, 'install_package', {
+            file_path: '0_userdata.0/dev/iobroker.hue-3.9.1.tgz',
+            host: 'other',
+        });
+        const sent = ctx.cmdExec.sent[0];
+        assert.equal(sent.host, 'system.host.other');
+        assert.equal(sent.data, 'url iobroker.hue-3.9.1.tgz --host other');
+        assert.deepEqual(sent.files, [
+            { name: 'iobroker.hue-3.9.1.tgz', file: Buffer.from('tgz-data').toString('base64') },
+        ]);
+    });
+
+    it('refuses a .tgz too large to be sent along with the command', async () => {
+        ctx.objects['system.host.other'] = { _id: 'system.host.other', type: 'host', common: {}, native: {} };
+        ctx.files['0_userdata.0']['dev/iobroker.big-1.0.0.tgz'] = Buffer.alloc(16 * 1024 * 1024 + 1, 1);
+        const args = { file_path: '0_userdata.0/dev/iobroker.big-1.0.0.tgz' };
+        const other = await call(ctx.mcp, 'install_package', { ...args, host: 'other' });
+        assert.equal(other.isError, true);
+        assert.match(other.json.error, /16\.0 MB, but at most 16 MB .* MCP server on host "other"/);
+        assert.equal(ctx.cmdExec.sent.length, 0);
+
+        // the own host gets it by its path
+        await callOk(ctx.mcp, 'install_package', args);
+        assert.equal(ctx.cmdExec.sent[0].files, undefined);
+    });
+
+    it('sends a .tgz along with the command if the path of the temporary folder has a space', async () => {
+        temp.restore();
+        temp = useTempFolder('with space');
+        await callOk(ctx.mcp, 'install_package', {
+            file_name: 'iobroker.hue-3.9.1.tgz',
+            file_content: Buffer.from('x').toString('base64'),
+        });
+        assert.equal(ctx.cmdExec.sent[0].data, 'url iobroker.hue-3.9.1.tgz --host testhost');
+        assert.equal(ctx.cmdExec.sent[0].files[0].name, 'iobroker.hue-3.9.1.tgz');
+
+        ctx.files['0_userdata.0']['dev/iobroker.big-1.0.0.tgz'] = Buffer.alloc(16 * 1024 * 1024 + 1, 1);
+        const big = await call(ctx.mcp, 'install_package', { file_path: '0_userdata.0/dev/iobroker.big-1.0.0.tgz' });
+        assert.match(big.json.error, /contains a space/);
     });
 
     it('reports a failed installation and restarts nothing', async () => {

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const { McpServer } = require('../build/index.js');
 const { createMockAdapter } = require('./mockAdapter');
+const { useTempFolder } = require('./helpers');
 
 const INITIALIZE = {
     jsonrpc: '2.0',
@@ -219,17 +220,34 @@ describe('download and upload links', () => {
     });
 
     it('installs an uploaded .tgz with install_package', async () => {
-        const { json } = await ctx.call('prepare_upload', { name: 'iobroker.hue-3.9.1.tgz' });
-        const upload = await fetch(json.data.url, { method: 'POST', body: 'tgz-data' });
-        assert.equal(upload.status, 200);
+        const fs = require('node:fs');
+        const path = require('node:path');
+        // the own host gets the upload by its path, which must not contain a space
+        const temp = useTempFolder('upload');
+        try {
+            const { json } = await ctx.call('prepare_upload', { name: 'iobroker.hue-3.9.1.tgz' });
+            const upload = await fetch(json.data.url, { method: 'POST', body: 'tgz-data' });
+            assert.equal(upload.status, 200);
 
-        const installed = await ctx.call('install_package', { upload_id: json.data.upload_id });
-        assert.equal(installed.isError, false, JSON.stringify(installed.json));
-        assert.equal(ctx.cmdExec.sent[0].data, 'url iobroker.hue-3.9.1.tgz --host testhost');
-        assert.deepEqual(ctx.cmdExec.sent[0].files, [
-            { name: 'iobroker.hue-3.9.1.tgz', file: Buffer.from('tgz-data').toString('base64') },
-        ]);
-        assert.equal(installed.json.data.adapter, 'hue');
+            let file;
+            const send = ctx.adapter.sendToHost;
+            ctx.adapter.sendToHost = (host, command, message, callback) => {
+                file = message.data.split(' ')[1];
+                assert.equal(fs.readFileSync(file, 'utf8'), 'tgz-data');
+                return send(host, command, message, callback);
+            };
+            const installed = await ctx.call('install_package', { upload_id: json.data.upload_id });
+            assert.equal(installed.isError, false, JSON.stringify(installed.json));
+            assert.equal(ctx.cmdExec.sent[0].data, `url ${file} --host testhost`);
+            assert.equal(path.basename(file), 'iobroker.hue-3.9.1.tgz');
+            assert.ok(file.startsWith(temp.folder), file);
+            assert.equal(ctx.cmdExec.sent[0].files, undefined);
+            assert.equal(installed.json.data.adapter, 'hue');
+            // a finished installation uses the upload up
+            assert.equal(fs.existsSync(file), false);
+        } finally {
+            temp.restore();
+        }
     });
 });
 

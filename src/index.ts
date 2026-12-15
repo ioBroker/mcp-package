@@ -573,8 +573,15 @@ const ACL_WRITE = 0x2;
 const MAX_RESULT_BYTES = 900 * 1024;
 /** How long a download or upload link stays valid (ms). */
 const TRANSFER_TTL = 15 * 60_000;
-/** Largest file that can be uploaded through a link (it travels base64-encoded in a message to the host). */
+/** Largest file that can be uploaded through a link. */
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+/**
+ * Largest .tgz that `install_package` sends along with the command to a host. It travels base64-encoded (+33 %) in
+ * one message through the states database. Redis disconnects a pub/sub client whose pending output reaches 32 MB
+ * (`client-output-buffer-limit pubsub`, counted in the allocator's size classes, so a message of about 30 MB is
+ * already too much) and the message is lost.
+ */
+const MAX_CMD_FILE_BYTES = 16 * 1024 * 1024;
 
 /** Size of a text inside the JSON-RPC message, where it is escaped once more. */
 function wireSize(text: string): number {
@@ -4157,7 +4164,9 @@ export default class McpServer {
                         '("ioBroker/ioBroker.hue#main" or https URL), an https URL of a .tgz or a .tgz path on the ' +
                         'target host; `file_path` - a .tgz in the ioBroker file storage ("0_userdata.0/x.tgz"); or ' +
                         '`file_name` + `file_content` - a small .tgz as base64; or `upload_id` - a .tgz uploaded ' +
-                        'via prepare_upload (for large files). Waits until the installation is ' +
+                        'via prepare_upload (for large files). A .tgz for another host than the one of this MCP ' +
+                        `server is sent along with the command and can have at most ${MAX_CMD_FILE_BYTES / 1024 / 1024} MB. ` +
+                        'Waits until the installation is ' +
                         'finished (or `timeout`), returns the exit code and the last output lines. Enabled instances ' +
                         'of the adapter are restarted afterwards; no new instance is created. `instances` tells for ' +
                         'each restarted instance whether it came up again (alive) within `start_timeout` and its ' +
@@ -6919,6 +6928,8 @@ export default class McpServer {
 
         let source: string;
         let files: { name: string; file: string }[] | undefined;
+        /** A temporary copy of the package for the host (link token), removed when the installation is done */
+        let copy: string | undefined;
         if (params.source !== undefined) {
             source = params.source.trim();
             // The host splits the command at spaces, so a source must be one argument and no option
@@ -6931,14 +6942,13 @@ export default class McpServer {
             }
         } else {
             let fileName: string;
-            let data: Buffer;
+            let data: Buffer | undefined;
             if (params.file_path !== undefined) {
                 const { adapterName, fileName: storageName } = McpServer.parseFilePath(params.file_path);
                 const result = await this.adapter.readFileAsync(adapterName, storageName, { user: this.user });
                 data = Buffer.isBuffer(result.file) ? result.file : Buffer.from(result.file || '');
                 fileName = storageName.split('/').pop() || '';
             } else if (upload) {
-                data = fs.readFileSync(upload.file);
                 fileName = upload.name;
             } else {
                 if (!params.file_name) {
@@ -6950,15 +6960,45 @@ export default class McpServer {
             if (!fileName.toLowerCase().endsWith('.tgz')) {
                 throw new Error('Only .tgz files can be installed');
             }
-            if (!data.length) {
+            const size = data ? data.length : upload?.size || 0;
+            if (!size) {
                 throw new Error('The .tgz file is empty');
             }
-            if (!this.adapter.supportsFeature?.('CONTROLLER_CMD_EXEC_FILES')) {
-                throw new Error('Installing a .tgz file requires a js-controller that supports files in cmdExec');
+            // The CLI on the host of this MCP server gets the file by its path. Sent along with the command, the
+            // file travels base64-encoded in one message through the states database, and Redis drops a
+            // subscriber that does not take such a message fast enough: then the host never gets the command.
+            // The host splits the command at spaces, so the path must not contain any.
+            const folder = this.transferDir ?? os.tmpdir();
+            if (host === this.adapter.host && !/\s/.test(folder)) {
+                if (upload) {
+                    source = upload.file;
+                } else {
+                    copy = this.createTransfer('upload', fileName, data);
+                    source = this.transfers.get(copy)!.file;
+                }
+            } else {
+                if (size > MAX_CMD_FILE_BYTES) {
+                    const instead =
+                        host === this.adapter.host
+                            ? `The temporary folder "${folder}" of this MCP server contains a space, so the file ` +
+                              'cannot be given to the host by its path. Give'
+                            : `Install it through an MCP server on host "${host}", which gives the file to the ` +
+                              'host by its path, or give';
+                    throw new Error(
+                        `The .tgz file has ${(size / 1024 / 1024).toFixed(1)} MB, but at most ` +
+                            `${MAX_CMD_FILE_BYTES / 1024 / 1024} MB can be sent along with the command: the ` +
+                            `states database (Redis) drops larger messages. ${instead} an https URL of the file ` +
+                            'as "source".',
+                    );
+                }
+                if (!this.adapter.supportsFeature?.('CONTROLLER_CMD_EXEC_FILES')) {
+                    throw new Error('Installing a .tgz file requires a js-controller that supports files in cmdExec');
+                }
+                data ??= fs.readFileSync(upload!.file);
+                // The command refers to the file by name, so it must not contain spaces, "/" or "\"
+                source = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+                files = [{ name: source, file: data.toString('base64') }];
             }
-            // The command refers to the file by name, so it must not contain spaces, "/" or "\"
-            source = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-            files = [{ name: source, file: data.toString('base64') }];
         }
 
         const result = await this.runHostCommand(
@@ -6967,8 +7007,14 @@ export default class McpServer {
             params.timeout,
             files,
         );
-        if (upload && result.finished) {
-            this.removeTransfer(params.upload_id!);
+        // An unfinished installation may still read the file: it is removed when its link expires
+        if (result.finished) {
+            if (upload) {
+                this.removeTransfer(params.upload_id!);
+            }
+            if (copy) {
+                this.removeTransfer(copy);
+            }
         }
         const adapterName = extractAdapterName(
             params.file_path || params.file_name || upload?.name || params.source || '',

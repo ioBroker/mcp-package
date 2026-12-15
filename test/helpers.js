@@ -1,4 +1,6 @@
 /** Shared helpers for the MCP tool tests. */
+const fs = require('node:fs');
+const path = require('node:path');
 const { createInProcessMcp } = require('../build/index.js');
 const { createMockAdapter } = require('./mockAdapter');
 
@@ -78,4 +80,34 @@ async function callOk(mcp, name, args) {
     return result.json.data;
 }
 
-module.exports = { startMcp, startMcpWithDefaults, call, callOk };
+const TEMP_VARIABLES = ['TMPDIR', 'TMP', 'TEMP'];
+
+/**
+ * Let `os.tmpdir()` return a new folder of the repository, e.g. one with a space in its path, as on Windows.
+ *
+ * @param name name of the folder below `tmp/`
+ * @returns the folder and a function that restores the variables and removes the folder
+ */
+function useTempFolder(name) {
+    const folder = path.join(__dirname, '..', 'tmp', name);
+    fs.mkdirSync(folder, { recursive: true });
+    const saved = TEMP_VARIABLES.map(key => process.env[key]);
+    for (const key of TEMP_VARIABLES) {
+        process.env[key] = folder;
+    }
+    return {
+        folder,
+        restore() {
+            TEMP_VARIABLES.forEach((key, i) => {
+                if (saved[i] === undefined) {
+                    delete process.env[key];
+                } else {
+                    process.env[key] = saved[i];
+                }
+            });
+            fs.rmSync(folder, { recursive: true, force: true });
+        },
+    };
+}
+
+module.exports = { startMcp, startMcpWithDefaults, call, callOk, useTempFolder };
