@@ -133,6 +133,7 @@ const TOOL_RIGHTS: Record<string, (rights: Rights) => boolean> = {
     create_alias: objectWrite,
     delete_object: rights => !!rights.object?.delete,
     delete_orphan_states: rights => !!rights.state?.delete,
+    repair_history: sendTo,
     write_file: fileWrite,
     rename_file: fileWrite,
     mkdir: fileWrite,
@@ -174,6 +175,37 @@ const STATE_POLL_INTERVAL = 250;
 const UPLOAD_STATE = /^system\.adapter\.[^.]+\.upload$/;
 /** How many IDs the confirmation of `delete_orphan_states` names. */
 const CONFIRM_ID_COUNT = 10;
+/** The instances of the adapters that keep the history of states, whose values `repair_history` changes */
+const REPAIR_HISTORY = /^(history|sql|influxdb)\.\d+$/;
+/** `repair_history` deletes by a limit or shifts at most this many values at once */
+const REPAIR_MAX_VALUES = 10_000;
+/** `repair_history` sends the values in parts of this size */
+const REPAIR_CHUNK = 500;
+/** How long a history adapter may take for one part (ms) */
+const REPAIR_TIMEOUT = 30_000;
+/** `repair_history` shows this many of the first and of the last values it would change */
+const REPAIR_PREVIEW_COUNT = 5;
+
+/** What `repair_history` changes */
+interface HistoryRepairPlan {
+    id: string;
+    instance: string;
+    action: 'delete' | 'shift';
+    start: number;
+    end: number;
+    /** delete: only the values above or below a limit, e.g. "above 1000" */
+    filter?: string;
+    /** shift: what is added to each value */
+    offset?: number;
+    /** shift without a given offset: the value before start that the first one continues */
+    before?: { ts: number; val: number };
+    /** How many values change */
+    count: number;
+    /** delete of a whole range: there are more values than were read */
+    more: boolean;
+    /** The values that change, oldest first */
+    values: { ts: number; val: unknown }[];
+}
 /** Maximum length of the installation notes of the administrator. */
 const MAX_INSTALLATION_NOTES = 2000;
 /** URI of the resource with the installation notes. */
@@ -3120,6 +3152,66 @@ export default class McpServer {
                                 `${more > 0 ? ` and ${more} more` : ''}?`,
                         );
                         return ok({ ok: true, data: await this.applyReplacement(plan, newId) });
+                    } catch (e) {
+                        return fail(e);
+                    }
+                },
+            );
+
+            server.registerTool(
+                'repair_history',
+                {
+                    title: 'Repair the history of a state',
+                    annotations: {
+                        readOnlyHint: false,
+                        destructiveHint: true,
+                        idempotentHint: false,
+                        openWorldHint: false,
+                    },
+                    description:
+                        'Repair the stored history of a state in history, sql or influxdb. action "delete" deletes ' +
+                        'the values between `start` and `end`, with `above` or `below` only those above or below ' +
+                        'a limit (e.g. the spikes of a sensor). action "shift" adds `offset` to the values between ' +
+                        '`start` and `end`, e.g. to fix the jump of a meter reading after a reset or a new meter; ' +
+                        'without `offset` the first value from `start` on continues the last one before it. Values ' +
+                        'logged after `end` are not changed, nor the ones logged later. With dryRun=true nothing is changed and the result ' +
+                        'shows the values it would change. Deleted values cannot be restored. Times are ISO 8601, ' +
+                        'without a time zone in the one of the host.',
+                    inputSchema: {
+                        id: z.string().min(1).describe('State ID, e.g. "shelly.0.meter.energy"'),
+                        action: z.enum(['delete', 'shift']).describe('"delete" values or "shift" them by an offset'),
+                        start: z.string().min(1).describe('First moment of the range, e.g. "2026-12-01T00:00"'),
+                        end: z.string().optional().describe('Last moment of the range (default: now)'),
+                        above: z.number().optional().describe('delete: only the values above this'),
+                        below: z.number().optional().describe('delete: only the values below this'),
+                        offset: z
+                            .number()
+                            .optional()
+                            .describe(
+                                'shift: add this to each value (default: so that the jump at `start` disappears)',
+                            ),
+                        instance: z
+                            .string()
+                            .optional()
+                            .describe('History instance, e.g. "sql.0" (default: the one that logs the state)'),
+                        dryRun: z.boolean().optional().describe('Only show what would change, change nothing'),
+                    },
+                },
+                async ({ dryRun, ...args }) => {
+                    try {
+                        const plan = await this.planHistoryRepair(args);
+                        if (dryRun || !plan.count) {
+                            return ok({ ok: true, data: { ...McpServer.repairPreview(plan), dryRun: !!dryRun } });
+                        }
+                        await confirm(
+                            plan.action === 'delete'
+                                ? `Delete ${plan.more ? 'more than ' : ''}${plan.count} value(s) of "${plan.id}" in ${plan.instance} between ` +
+                                      `${McpServer.historyTime(plan.start)} and ${McpServer.historyTime(plan.end)}` +
+                                      `${plan.filter ? ` (${plan.filter})` : ''}? Deleted values cannot be restored.`
+                                : `Add ${plan.offset} to ${plan.count} value(s) of "${plan.id}" in ${plan.instance} ` +
+                                      `between ${McpServer.historyTime(plan.start)} and ${McpServer.historyTime(plan.end)}?`,
+                        );
+                        return ok({ ok: true, data: await this.applyHistoryRepair(plan) });
                     } catch (e) {
                         return fail(e);
                     }
@@ -8683,6 +8775,317 @@ export default class McpServer {
             throw new Error(`"${instance.id}" did not answer - javascript adapter 10.1.0 or newer is required`);
         }
         return result as Record<string, unknown>;
+    }
+
+    /** A time of the history as ISO 8601 in the time zone of the host, e.g. "2026-12-16T03:00:12+01:00". */
+    private static historyTime(ts: number): string {
+        const date = new Date(ts);
+        const pad = (value: number): string => String(Math.trunc(Math.abs(value))).padStart(2, '0');
+        const offset = -date.getTimezoneOffset();
+        return (
+            `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T` +
+            `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+            `${offset < 0 ? '-' : '+'}${pad(offset / 60)}:${pad(offset % 60)}`
+        );
+    }
+
+    /** A time given as ISO 8601 (without a time zone in the one of the host, a day alone at midnight), in ms. */
+    private static parseTime(text: string, name: string): number {
+        const trimmed = text.trim();
+        // JavaScript reads a day alone as UTC, a day with a time as local time
+        const ts = new Date(/^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00` : trimmed).getTime();
+        if (isNaN(ts)) {
+            throw new Error(`Invalid ${name} "${text}": expected ISO 8601, e.g. "2026-12-01T00:00"`);
+        }
+        return ts;
+    }
+
+    /** a + b without the noise of floating point numbers: rounded to the decimals of the two. */
+    private static addNumbers(a: number, b: number): number {
+        const decimals = (value: number): number => (String(value).split('.')[1] || '').length;
+        const digits = Math.min(10, Math.max(decimals(a), decimals(b)));
+        return Math.round((a + b) * 10 ** digits) / 10 ** digits;
+    }
+
+    /**
+     * The history instance whose values of a state are repaired: the given one, or the one that logs the state.
+     *
+     * @param obj the object of the state
+     * @param instance the instance given in the request
+     */
+    private async repairInstance(obj: ioBroker.Object, instance?: string): Promise<string> {
+        if (instance) {
+            const found = await this.getInstance(instance);
+            if (!REPAIR_HISTORY.test(found.id)) {
+                throw new Error(`"${found.id}" is not an instance of history, sql or influxdb`);
+            }
+            return found.id;
+        }
+        const logging = Object.entries((obj.common as { custom?: Record<string, unknown> })?.custom || {})
+            .filter(([id, settings]) => REPAIR_HISTORY.test(id) && (settings as { enabled?: boolean })?.enabled)
+            .map(([id]) => id);
+        if (!logging.length) {
+            throw new Error(`No history instance logs "${obj._id}": name the one with its values in \`instance\``);
+        }
+        if (logging.length > 1) {
+            throw new Error(`"${obj._id}" is logged by ${logging.join(', ')}: name one in \`instance\``);
+        }
+        return logging[0];
+    }
+
+    /** Throw if the history instance does not support a command of `features`, e.g. "update". */
+    private async assertHistoryFeature(instance: string, feature: string): Promise<void> {
+        let answer: { supportedFeatures?: unknown } | null = null;
+        try {
+            answer = (await this.adapter.sendToAsync(
+                instance,
+                'features',
+                {},
+                { timeout: 10_000, user: this.user },
+            )) as { supportedFeatures?: unknown } | null;
+        } catch {
+            // reported below
+        }
+        if (!Array.isArray(answer?.supportedFeatures) || !answer.supportedFeatures.includes(feature)) {
+            throw new Error(
+                `${instance} does not support "${feature}"${answer ? '' : ' (it does not answer the message features)'}`,
+            );
+        }
+    }
+
+    /**
+     * The stored values of a state between start and end (without the values around them that are added for
+     * charts), oldest first; `more` if there are more than {@link REPAIR_MAX_VALUES}.
+     */
+    private async readHistoryValues(
+        id: string,
+        instance: string,
+        start: number,
+        end: number,
+    ): Promise<{ values: { ts: number; val: unknown }[]; more: boolean }> {
+        const options: Record<string, unknown> = {
+            instance,
+            start,
+            end,
+            aggregate: 'none',
+            count: REPAIR_MAX_VALUES + 1,
+            removeBorderValues: true,
+            // not a typed field, but the controller honors it for the ACL checks
+            user: this.user,
+        };
+        const res = await this.adapter.getHistoryAsync(id, options);
+        const values = ((res?.result || []) as { ts: number; val: unknown }[])
+            .filter(entry => typeof entry?.ts === 'number' && entry.ts >= start && entry.ts <= end)
+            .sort((a, b) => a.ts - b.ts)
+            .map(entry => ({ ts: entry.ts, val: entry.val }));
+        return { values: values.slice(0, REPAIR_MAX_VALUES), more: values.length > REPAIR_MAX_VALUES };
+    }
+
+    /** The newest stored number of a state before a time, if any. */
+    private async lastHistoryNumberBefore(
+        id: string,
+        instance: string,
+        before: number,
+    ): Promise<{ ts: number; val: number } | undefined> {
+        const options: Record<string, unknown> = {
+            instance,
+            end: before - 1,
+            aggregate: 'none',
+            count: 10,
+            returnNewestEntries: true,
+            removeBorderValues: true,
+            user: this.user,
+        };
+        const res = await this.adapter.getHistoryAsync(id, options);
+        return ((res?.result || []) as { ts: number; val: unknown }[])
+            .filter(
+                (entry): entry is { ts: number; val: number } => entry?.ts < before && typeof entry.val === 'number',
+            )
+            .sort((a, b) => b.ts - a.ts)[0];
+    }
+
+    /** What `repair_history` would change: the values in the range that are deleted or shifted. */
+    private async planHistoryRepair(params: {
+        id: string;
+        action: 'delete' | 'shift';
+        start: string;
+        end?: string;
+        above?: number;
+        below?: number;
+        offset?: number;
+        instance?: string;
+    }): Promise<HistoryRepairPlan> {
+        const id = params.id.trim();
+        const start = McpServer.parseTime(params.start, 'start');
+        const end = params.end ? McpServer.parseTime(params.end, 'end') : Date.now();
+        if (end < start) {
+            throw new Error('`end` is before `start`');
+        }
+        const limited = params.above !== undefined || params.below !== undefined;
+        if (params.action === 'shift' && limited) {
+            throw new Error('`above` and `below` are for the action "delete"');
+        }
+        if (params.action === 'delete' && params.offset !== undefined) {
+            throw new Error('`offset` is for the action "shift"');
+        }
+        const obj = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        if (!obj) {
+            throw new Error(`Object "${id}" not found`);
+        }
+        const instance = await this.repairInstance(obj, params.instance);
+        await this.assertOtherPermission('sendto', `change the history in "${instance}"`);
+        await this.assertHistoryFeature(
+            instance,
+            params.action === 'shift' ? 'update' : limited ? 'delete' : 'deleteRange',
+        );
+        const read = await this.readHistoryValues(id, instance, start, end);
+        const plan: HistoryRepairPlan = {
+            id,
+            instance,
+            action: params.action,
+            start,
+            end,
+            count: 0,
+            more: read.more,
+            values: read.values,
+        };
+        const tooMany = (): Error =>
+            new Error(
+                `More than ${REPAIR_MAX_VALUES} values of "${id}" between ${McpServer.historyTime(start)} and ` +
+                    `${McpServer.historyTime(end)}: choose a shorter range`,
+            );
+        if (params.action === 'delete') {
+            if (limited) {
+                if (read.more) {
+                    throw tooMany();
+                }
+                const { above, below } = params;
+                plan.values = read.values.filter(
+                    entry =>
+                        typeof entry.val === 'number' &&
+                        ((above !== undefined && entry.val > above) || (below !== undefined && entry.val < below)),
+                );
+                plan.filter = [above !== undefined ? `above ${above}` : '', below !== undefined ? `below ${below}` : '']
+                    .filter(Boolean)
+                    .join(' or ');
+            }
+        } else {
+            if (read.more) {
+                throw tooMany();
+            }
+            // nothing to shift in a value without a number (null)
+            plan.values = read.values.filter(entry => entry.val !== null && entry.val !== undefined);
+            const other = plan.values.find(entry => typeof entry.val !== 'number');
+            if (other) {
+                throw new Error(`Only numbers can be shifted, "${id}" has the value ${JSON.stringify(other.val)}`);
+            }
+            if (params.offset !== undefined) {
+                plan.offset = params.offset;
+            } else if (plan.values.length) {
+                const before = await this.lastHistoryNumberBefore(id, instance, start);
+                if (!before) {
+                    throw new Error(
+                        `"${id}" has no value before ${McpServer.historyTime(start)} to continue: give \`offset\``,
+                    );
+                }
+                plan.before = before;
+                plan.offset = McpServer.addNumbers(before.val, -(plan.values[0].val as number));
+            } else {
+                plan.offset = 0;
+            }
+            if (!plan.offset) {
+                plan.values = [];
+            }
+        }
+        plan.count = plan.values.length;
+        return plan;
+    }
+
+    /** The answer of `repair_history` without changing anything: the range and some of the values. */
+    private static repairPreview(plan: HistoryRepairPlan): Record<string, unknown> {
+        const shown =
+            plan.values.length > 2 * REPAIR_PREVIEW_COUNT
+                ? [...plan.values.slice(0, REPAIR_PREVIEW_COUNT), ...plan.values.slice(-REPAIR_PREVIEW_COUNT)]
+                : plan.values;
+        return {
+            id: plan.id,
+            instance: plan.instance,
+            action: plan.action,
+            start: McpServer.historyTime(plan.start),
+            end: McpServer.historyTime(plan.end),
+            ...(plan.filter ? { filter: plan.filter } : {}),
+            ...(plan.action === 'shift' ? { offset: plan.offset } : {}),
+            ...(plan.before
+                ? {
+                      before: {
+                          ts: plan.before.ts,
+                          time: McpServer.historyTime(plan.before.ts),
+                          value: plan.before.val,
+                      },
+                  }
+                : {}),
+            count: plan.count,
+            ...(plan.more ? { more: true } : {}),
+            values: shown.map(entry => ({
+                ts: entry.ts,
+                time: McpServer.historyTime(entry.ts),
+                value: entry.val,
+                ...(plan.action === 'shift'
+                    ? { newValue: McpServer.addNumbers(entry.val as number, plan.offset || 0) }
+                    : {}),
+            })),
+            ...(shown.length < plan.values.length ? { valuesShown: shown.length } : {}),
+        };
+    }
+
+    /** Delete or shift the values of the plan, in parts; an error tells how many were done before. */
+    private async applyHistoryRepair(plan: HistoryRepairPlan): Promise<Record<string, unknown>> {
+        const send = async (command: string, message: unknown): Promise<void> => {
+            const answer = (await this.adapter.sendToAsync(plan.instance, command, message, {
+                timeout: REPAIR_TIMEOUT,
+                user: this.user,
+            })) as { success?: boolean; error?: unknown } | null;
+            if (!answer || answer.error || answer.success === false) {
+                const error = answer?.error;
+                throw new Error(
+                    `${plan.instance} did not ${command}: ${
+                        typeof error === 'string' ? error : error ? JSON.stringify(error) : 'no answer'
+                    }`,
+                );
+            }
+        };
+        const done = { ...McpServer.repairPreview(plan), values: undefined, valuesShown: undefined };
+        if (plan.action === 'delete' && !plan.filter) {
+            await send('deleteRange', { id: plan.id, start: plan.start, end: plan.end });
+            return { ...done, deleted: plan.count, ...(plan.more ? { deletedMore: true } : {}) };
+        }
+        let count = 0;
+        try {
+            for (let i = 0; i < plan.values.length; i += REPAIR_CHUNK) {
+                const chunk = plan.values.slice(i, i + REPAIR_CHUNK);
+                if (plan.action === 'delete') {
+                    await send(
+                        'delete',
+                        chunk.map(entry => ({ id: plan.id, ts: entry.ts })),
+                    );
+                } else {
+                    await send(
+                        'update',
+                        chunk.map(entry => ({
+                            id: plan.id,
+                            state: { ts: entry.ts, val: McpServer.addNumbers(entry.val as number, plan.offset || 0) },
+                        })),
+                    );
+                }
+                count += chunk.length;
+            }
+        } catch (e) {
+            throw new Error(
+                `${e instanceof Error ? e.message : String(e)} - ${count} of ${plan.count} value(s) were ` +
+                    `${plan.action === 'delete' ? 'deleted' : 'changed'} before`,
+            );
+        }
+        return { ...done, [plan.action === 'delete' ? 'deleted' : 'changed']: count };
     }
 
     /** Whether `send_to` may address this instance (by adapter name, instance or `*`). */

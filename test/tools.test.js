@@ -3719,3 +3719,206 @@ describe('list_backups and start_backup', () => {
         assert.match(none.text, /No backup adapter \(backitup\) is installed/);
     });
 });
+
+describe('repair_history', () => {
+    let ctx;
+    /** The messages sent to the history instance, except `features` */
+    let sent;
+    /** The options of the reads of the history */
+    let reads;
+    /** The stored values of the state */
+    let stored;
+    const minute = 60_000;
+    const start = Date.UTC(2026, 11, 1, 0, 0);
+    const iso = ts => new Date(ts).toISOString();
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+        ctx.objects['hue.0.light.brightness'].common.custom = { 'history.0': { enabled: true } };
+        ctx.objects['system.adapter.history.0'] = {
+            _id: 'system.adapter.history.0',
+            type: 'instance',
+            common: { name: 'history', enabled: true },
+            native: {},
+        };
+        sent = [];
+        reads = [];
+        stored = [];
+        ctx.adapter.getHistoryAsync = (id, options) => {
+            reads.push(options);
+            if (options.returnNewestEntries) {
+                return Promise.resolve({
+                    result: stored.filter(entry => entry.ts <= options.end).slice(-options.count),
+                });
+            }
+            // like history: with the value before start that is added for charts
+            return Promise.resolve({
+                result: stored
+                    .filter(entry => entry.ts <= options.end)
+                    .filter((entry, index, all) => {
+                        const next = all[index + 1];
+                        return entry.ts >= options.start || (next && next.ts >= options.start);
+                    }),
+            });
+        };
+        const sendToAsync = ctx.adapter.sendToAsync;
+        ctx.features = ['update', 'delete', 'deleteRange', 'deleteAll', 'storeState'];
+        ctx.adapter.sendToAsync = (target, command, message, options) => {
+            if (command === 'features') {
+                return Promise.resolve({ supportedFeatures: ctx.features });
+            }
+            if (['delete', 'deleteRange', 'update'].includes(command)) {
+                sent.push({ target, command, message });
+                return Promise.resolve({ success: true });
+            }
+            return sendToAsync(target, command, message, options);
+        };
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('deletes a range after a preview', async () => {
+        stored = [-1, 0, 1, 2, 3].map(i => ({ ts: start + i * minute, val: 10 + i }));
+        const args = {
+            id: 'hue.0.light.brightness',
+            action: 'delete',
+            start: iso(start),
+            end: iso(start + 2 * minute),
+        };
+        const preview = await callOk(ctx.mcp, 'repair_history', { ...args, dryRun: true });
+        assert.equal(preview.dryRun, true);
+        assert.equal(preview.instance, 'history.0');
+        assert.equal(preview.count, 3);
+        assert.deepEqual(
+            preview.values.map(entry => entry.value),
+            [10, 11, 12],
+        );
+        assert.equal(preview.start, McpServer.historyTime(start));
+        assert.equal(reads[0].instance, 'history.0');
+        assert.equal(reads[0].aggregate, 'none');
+        assert.deepEqual(sent, []);
+
+        const data = await callOk(ctx.mcp, 'repair_history', args);
+        assert.equal(data.deleted, 3);
+        assert.equal(data.values, undefined);
+        assert.deepEqual(sent, [
+            {
+                target: 'history.0',
+                command: 'deleteRange',
+                message: { id: 'hue.0.light.brightness', start, end: start + 2 * minute },
+            },
+        ]);
+    });
+
+    it('deletes only the values above or below a limit', async () => {
+        stored = [10, 99_999, 12, -5000, 13].map((val, i) => ({ ts: start + i * minute, val }));
+        const data = await callOk(ctx.mcp, 'repair_history', {
+            id: 'hue.0.light.brightness',
+            action: 'delete',
+            start: iso(start),
+            above: 1000,
+            below: 0,
+        });
+        assert.equal(data.filter, 'above 1000 or below 0');
+        assert.equal(data.deleted, 2);
+        assert.deepEqual(sent, [
+            {
+                target: 'history.0',
+                command: 'delete',
+                message: [
+                    { id: 'hue.0.light.brightness', ts: start + minute },
+                    { id: 'hue.0.light.brightness', ts: start + 3 * minute },
+                ],
+            },
+        ]);
+    });
+
+    it('shifts the values after a meter reset so that the jump disappears', async () => {
+        stored = [
+            { ts: start - 60 * minute, val: 11_999.5 },
+            { ts: start - minute, val: 12_000 },
+            { ts: start, val: 5 },
+            { ts: start + minute, val: 7.5 },
+            { ts: start + 2 * minute, val: 10.2 },
+        ];
+        const args = { id: 'hue.0.light.brightness', action: 'shift', start: iso(start) };
+        const preview = await callOk(ctx.mcp, 'repair_history', { ...args, dryRun: true });
+        assert.equal(preview.offset, 11_995);
+        assert.deepEqual(preview.before, {
+            ts: start - minute,
+            time: McpServer.historyTime(start - minute),
+            value: 12_000,
+        });
+        assert.deepEqual(
+            preview.values.map(entry => [entry.value, entry.newValue]),
+            [
+                [5, 12_000],
+                [7.5, 12_002.5],
+                [10.2, 12_005.2],
+            ],
+        );
+        assert.deepEqual(sent, []);
+
+        const data = await callOk(ctx.mcp, 'repair_history', args);
+        assert.equal(data.changed, 3);
+        assert.deepEqual(sent, [
+            {
+                target: 'history.0',
+                command: 'update',
+                message: [
+                    { id: 'hue.0.light.brightness', state: { ts: start, val: 12_000 } },
+                    { id: 'hue.0.light.brightness', state: { ts: start + minute, val: 12_002.5 } },
+                    { id: 'hue.0.light.brightness', state: { ts: start + 2 * minute, val: 12_005.2 } },
+                ],
+            },
+        ]);
+
+        sent.length = 0;
+        const given = await callOk(ctx.mcp, 'repair_history', { ...args, offset: 0.1, end: iso(start) });
+        assert.equal(given.changed, 1);
+        assert.deepEqual(sent[0].message, [{ id: 'hue.0.light.brightness', state: { ts: start, val: 5.1 } }]);
+    });
+
+    it('refuses what it cannot do', async () => {
+        stored = [{ ts: start, val: 'on' }];
+        const error = async (args, pattern) => {
+            const result = await call(ctx.mcp, 'repair_history', {
+                id: 'hue.0.light.brightness',
+                action: 'delete',
+                start: iso(start),
+                ...args,
+            });
+            assert.ok(result.isError, result.text);
+            assert.match(result.text, pattern);
+        };
+        await error({ action: 'shift' }, /Only numbers can be shifted/);
+        await error({ offset: 1 }, /`offset` is for the action \\"shift\\"/);
+        await error({ action: 'shift', above: 1 }, /`above` and `below` are for the action \\"delete\\"/);
+        await error({ end: iso(start - minute) }, /`end` is before `start`/);
+        await error({ start: 'last week' }, /Invalid start/);
+        // a day alone is midnight in the time zone of the host, as with a time
+        stored = [];
+        const day = await callOk(ctx.mcp, 'repair_history', {
+            id: 'hue.0.light.brightness',
+            action: 'delete',
+            start: '2026-12-01',
+            end: '2026-12-01T12:00',
+            dryRun: true,
+        });
+        assert.equal(day.start, McpServer.historyTime(new Date(2026, 11, 1).getTime()));
+        assert.equal(day.count, 0);
+        await error({ instance: 'admin.0' }, /"admin\.0\\" is not an instance of history, sql or influxdb/);
+        ctx.features = ['deleteAll'];
+        await error({}, /history\.0 does not support \\"deleteRange\\"/);
+        delete ctx.objects['hue.0.light.brightness'].common.custom;
+        await error({}, /No history instance logs \\"hue\.0\.light\.brightness\\"/);
+        ctx.objects['hue.0.light.brightness'].common.custom = {
+            'history.0': { enabled: true },
+            'sql.0': { enabled: true },
+        };
+        await error({}, /is logged by history\.0, sql\.0: name one/);
+        assert.deepEqual(sent, []);
+    });
+});
