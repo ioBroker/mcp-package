@@ -561,6 +561,48 @@ type BackupType = (typeof BACKUP_TYPES)[number];
 const BACKUP_LIST_COUNT = 20;
 /** How long backitup may take to list the stored backups (ms); it asks every storage */
 const BACKUP_LIST_TIMEOUT = 50_000;
+/** `searchLogs` of js-controller returns at most this many entries. */
+const SEARCH_LOGS_MAX_ROWS = 5000;
+/** The first js-controller with the host command `searchLogs` (feature `CONTROLLER_SEARCH_LOGS`). */
+const SEARCH_LOGS_VERSION = '8.0.0-beta.0';
+/** How long `get_logs` waits for `searchLogs`, which may have to unpack several rotated files (ms). */
+const SEARCH_LOGS_TIMEOUT = 30_000;
+/** Log levels from the least to the most severe, like js-controller. */
+const LOG_LEVELS = ['silly', 'debug', 'info', 'warn', 'error'];
+/** The filters of `get_logs`. */
+interface LogFilter {
+    level?: string[];
+    from_ts?: number;
+    to_ts?: number;
+    limit?: number;
+    adapter?: string;
+    search?: string;
+}
+/** What `get_logs` tells about the rotated log files (`rotatedFiles`). */
+interface RotatedInfo {
+    searched: boolean;
+    files?: number;
+    truncated?: boolean;
+    oldestTs?: number | null;
+    logsFrom?: number;
+    hint?: string;
+}
+/** The result of searching the rotated log files. */
+interface RotatedSearch {
+    entries?: LogEntry[];
+    info: RotatedInfo;
+    /** From this time on the entries are complete */
+    completeFrom?: number;
+    maxRows?: number;
+    exact?: boolean;
+}
+/** A parsed entry of the host log. */
+interface LogEntry {
+    ts: number;
+    level: string;
+    source: string;
+    message: string;
+}
 /** The "everyone" read bit of an ioBroker ACL; the group and owner bits are shifted by 4 and 8. */
 const ACL_READ = 0x4;
 /** The "everyone" write bit of an ioBroker ACL; the group and owner bits are shifted by 4 and 8. */
@@ -2392,14 +2434,21 @@ export default class McpServer {
                 description:
                     'Retrieve recent ioBroker log lines from the host log file. Each entry has {ts, level, ' +
                     'source, message}. Optionally filter by `level` (error/warn/info/debug), by `adapter` ' +
-                    '(source, e.g. "hm-rpc.0" or "hm-rpc"), from `from_ts` (ms), or by `search` in the message. ' +
-                    'When a filter is set, a larger window of the log is scanned so the matching lines are not ' +
-                    'hidden behind debug spam. ' +
+                    '(source, e.g. "hm-rpc.0" or "hm-rpc"), by the time window `from_ts`..`to_ts` (ms), or by ' +
+                    '`search` in the message. When a filter is set, a larger window of the log is scanned so the ' +
+                    'matching lines are not hidden behind debug spam. If the current log file does not reach back ' +
+                    'to `from_ts`, the rotated log files of the previous days are searched too (js-controller ' +
+                    '8.0.0 or newer); `rotatedFiles` tells whether that happened, what may be missing and where the log files begin. ' +
                     '`logFile` tells the time of the newest line in the file and its size: if they do not change ' +
                     'between calls, the host does not see new log lines.',
                 inputSchema: {
                     level: z.array(z.enum(['error', 'warn', 'info', 'debug'])).optional(),
-                    from_ts: z.number().int().optional(),
+                    from_ts: z.number().int().optional().describe('Only lines from this time on (ms)'),
+                    to_ts: z
+                        .number()
+                        .int()
+                        .optional()
+                        .describe('Only lines up to this time (ms), e.g. to look at a past night; needs from_ts'),
                     limit: z.number().int().optional().describe('Maximum number of lines to return (default 200)'),
                     adapter: z.string().optional(),
                     search: z
@@ -2414,7 +2463,7 @@ export default class McpServer {
             async args => {
                 try {
                     // Keep the newest lines if not all of them fit
-                    const { logs, newestTs, fileSize } = await this.getLogs(args);
+                    const { logs, newestTs, fileSize, rotated } = await this.getLogs(args);
                     const page = fitItems(logs, 0, true);
                     const logFile: Record<string, unknown> = { newestLineTs: newestTs ?? null, size: fileSize ?? null };
                     if (newestTs !== undefined && Date.now() - newestTs > STALE_LOG_AGE) {
@@ -2425,7 +2474,12 @@ export default class McpServer {
                     }
                     return ok({
                         ok: true,
-                        data: { logs: page.items, logFile, ...pageInfo(page, logs, 'logs.json') },
+                        data: {
+                            logs: page.items,
+                            logFile,
+                            ...(rotated ? { rotatedFiles: rotated } : {}),
+                            ...pageInfo(page, logs, 'logs.json'),
+                        },
                     });
                 } catch (e) {
                     return fail(e);
@@ -2616,7 +2670,7 @@ export default class McpServer {
                     'runs and is connected; the scripts and scenes that use the ID, its alias target or its ' +
                     'aliases; and the log lines of that time that mention them, with the warnings and errors of ' +
                     'the instances involved. `findings` sums it up. The log reaches back as far as the log file ' +
-                    'the host writes now.',
+                    'the host writes now, with js-controller 8.0.0 or newer as far as its rotated log files.',
                 inputSchema: {
                     id: z.string().min(1).describe('State ID, e.g. "hue.0.light.on" or an alias'),
                     time: z
@@ -4867,8 +4921,8 @@ export default class McpServer {
      * `LogsWorker` parsing: strip the color codes, then split timestamp / level / rest, and treat lines
      * without a leading timestamp as continuations (e.g. stack traces) of the previous entry.
      */
-    private parseLogLines(rawLines: unknown[]): { ts: number; level: string; source: string; message: string }[] {
-        const entries: { ts: number; level: string; source: string; message: string }[] = [];
+    private parseLogLines(rawLines: unknown[]): LogEntry[] {
+        const entries: LogEntry[] = [];
         for (const raw of rawLines) {
             if (typeof raw !== 'string') {
                 continue;
@@ -4898,21 +4952,38 @@ export default class McpServer {
     }
 
     /**
-     * Read the tail of the host log file and filter it.
+     * Read the log of this host and filter it.
+     *
+     * The tail of the current log file is read first. If it does not reach back to `from_ts` and holds fewer than
+     * `limit` matching lines, the older entries are taken from the rotated log files with the host command
+     * `searchLogs` - only on js-controller 8.0.0 or newer, older hosts do not answer it at all.
      *
      * @returns the matching lines plus the time of the newest line in the read window and the file size, so a
-     *          log file that is no longer written (e.g. the host still reads the one before a rotation) shows
+     *          log file that is no longer written (e.g. the host still reads the one before a rotation) shows, and
+     *          `rotated`: whether the rotated files were searched and what is missing. `oldestTs`: from this time on
+     *          the lines read are complete - the first line of the tail, or with the rotated files from_ts, the day of
+     *          the oldest log file or the oldest entry `searchLogs` returned when it had to leave out older ones.
      */
-    private getLogs(params: {
-        level?: string[];
-        from_ts?: number;
-        limit?: number;
-        adapter?: string;
-        search?: string;
-    }): Promise<{ logs: Record<string, unknown>[]; newestTs?: number; oldestTs?: number; fileSize?: number }> {
+    private async getLogs(params: LogFilter): Promise<{
+        logs: Record<string, unknown>[];
+        newestTs?: number;
+        /** From this time on the returned log is complete: the start of the lines read, see `rotated` */
+        oldestTs?: number;
+        fileSize?: number;
+        rotated?: RotatedInfo;
+    }> {
         const limit = Math.max(1, params.limit || 200);
+        if (params.to_ts !== undefined) {
+            if (params.from_ts === undefined) {
+                throw new Error('to_ts needs from_ts: the window has to start somewhere');
+            }
+            if (params.to_ts < params.from_ts) {
+                throw new Error('to_ts must not be earlier than from_ts');
+            }
+        }
         // `search` is a text (case-insensitive) or a regular expression written as /pattern/flags
         let matches: ((message: string) => boolean) | undefined;
+        let searchIsText = false;
         if (params.search) {
             const regExp = params.search.match(/^\/(.+)\/([a-z]*)$/);
             if (regExp) {
@@ -4921,14 +4992,15 @@ export default class McpServer {
                     // without g/y: test() would continue from the last match
                     pattern = new RegExp(regExp[1], regExp[2].replace(/[gy]/g, ''));
                 } catch (e) {
-                    return Promise.reject(
-                        new Error(`Invalid regular expression ${params.search}: ${e instanceof Error ? e.message : e}`),
+                    throw new Error(
+                        `Invalid regular expression ${params.search}: ${e instanceof Error ? e.message : e}`,
                     );
                 }
                 matches = message => pattern.test(message);
             } else {
                 const text = params.search.toLowerCase();
                 matches = message => message.toLowerCase().includes(text);
+                searchIsText = true;
             }
         }
         const filtering = !!(
@@ -4937,67 +5009,293 @@ export default class McpServer {
             params.from_ts !== undefined ||
             matches
         );
+        const filter = (entries: LogEntry[]): LogEntry[] =>
+            entries.filter(
+                log =>
+                    (!params.level?.length || params.level.includes(log.level)) &&
+                    (params.from_ts === undefined || log.ts >= params.from_ts) &&
+                    (params.to_ts === undefined || log.ts <= params.to_ts) &&
+                    (!params.adapter || log.source === params.adapter || log.source.startsWith(`${params.adapter}.`)) &&
+                    (!matches || matches(log.message)),
+            );
+
         // The host `getLogs` returns the tail of the log file (≈150 bytes per requested line). When a
         // filter is active, scan a much larger window so error/warn lines are not pushed out by a flood
         // of debug lines from a chatty adapter.
         const fetchLines = filtering ? Math.min(Math.max(limit * 10, 3000), 20000) : limit;
-
-        return new Promise((resolve, reject) => {
+        const rawList = await new Promise<unknown[]>((resolve, reject) => {
             // The controller expects the line count as the plain message (a number) and replies with an
             // ARRAY of raw string lines — NOT an object with a `list` property.
             this.adapter.sendToHost(this.adapter.host || null, 'getLogs', fetchLines, (result: any) => {
-                const rawList: unknown = Array.isArray(result) ? result : result?.list;
-                if (!Array.isArray(rawList)) {
-                    if (result && result.error) {
-                        reject(new Error(result.error));
-                    } else {
-                        resolve({ logs: [] });
-                    }
-                    return;
+                const list: unknown = Array.isArray(result) ? result : result?.list;
+                if (Array.isArray(list)) {
+                    resolve(list);
+                } else if (result && result.error) {
+                    reject(new Error(result.error));
+                } else {
+                    resolve([]);
                 }
-                let logs = this.parseLogLines(rawList);
-                const newestTs = logs.length ? logs[logs.length - 1].ts : undefined;
-                const oldestTs = logs.length ? logs[0].ts : undefined;
-                // The host appends the size of the log file as the last element: as a string after reading
-                // the file, as a number only if reading failed
-                const last = rawList[rawList.length - 1];
-                const fileSize =
-                    typeof last === 'number'
-                        ? last
-                        : typeof last === 'string' && /^\d+$/.test(last)
-                          ? Number(last)
-                          : undefined;
-                if (params.level && params.level.length) {
-                    logs = logs.filter(log => params.level!.includes(log.level));
-                }
-                if (params.from_ts !== undefined) {
-                    logs = logs.filter(log => log.ts >= params.from_ts!);
-                }
-                if (params.adapter) {
-                    const adapter = params.adapter;
-                    logs = logs.filter(log => log.source === adapter || log.source.startsWith(`${adapter}.`));
-                }
-                if (matches) {
-                    logs = logs.filter(log => matches(log.message));
-                }
-                // Return the most recent `limit` matching lines.
-                if (logs.length > limit) {
-                    logs = logs.slice(logs.length - limit);
-                }
-                resolve({
-                    logs: logs.map(log => ({
-                        ts: log.ts,
-                        level: log.level,
-                        source: log.source,
-                        message: log.message,
-                        host: this.adapter.host,
-                    })),
-                    newestTs,
-                    oldestTs,
-                    fileSize,
-                });
             });
         });
+        const tail = this.parseLogLines(rawList);
+        const newestTs = tail.length ? tail[tail.length - 1].ts : undefined;
+        // The host appends the size of the log file as the last element: as a string after reading
+        // the file, as a number only if reading failed
+        const last = rawList[rawList.length - 1];
+        const fileSize =
+            typeof last === 'number' ? last : typeof last === 'string' && /^\d+$/.test(last) ? Number(last) : undefined;
+        let logs = filter(tail);
+
+        // Search the rotated log files if the tail has not enough matching lines to fill `limit` and
+        // - it does not reach back to `from_ts`: the older lines are in the rotated files, or
+        // - it ends on a day before the one of `from_ts`: the host may still read the file before the rotation at
+        //   midnight (the case `logFile.hint` reports), and the window is in the current file. A tail that only ends
+        //   before `from_ts` on the same day means that nothing was logged since, e.g. when a client polls.
+        const fromTs = params.from_ts;
+        // the first line of the tail, or where the search of the rotated files was complete
+        let oldestTs = tail.length ? tail[0].ts : undefined;
+        let rotated: RotatedInfo | undefined;
+        if (
+            fromTs !== undefined &&
+            logs.length < limit &&
+            (newestTs === undefined || tail[0].ts > fromTs || newestTs < new Date(fromTs).setHours(0, 0, 0, 0))
+        ) {
+            const result = await this.searchRotatedLogs(params, fromTs, limit, logs.length, searchIsText);
+            rotated = result.info;
+            // Both the tail and the search reach up to now. The tail adds to the search only if it is not older than
+            // where the search is complete: a tail of the file before the rotation leaves a gap
+            const completeFrom = result.completeFrom;
+            if (result.entries && completeFrom !== undefined) {
+                oldestTs =
+                    oldestTs !== undefined && newestTs !== undefined && newestTs >= completeFrom
+                        ? Math.min(oldestTs, completeFrom)
+                        : completeFrom;
+            }
+            if (result.entries) {
+                // `searchLogs` reads the current file too: take from it what is not in the tail. That includes what
+                // was logged after the tail was read, and all of the current file if the host still read the one
+                // before the rotation for `getLogs`. The file is not strictly in time order (several processes write
+                // it), so compare the entries themselves instead of cutting at the time of the first line of the tail:
+                // by their first line, as the last entry of the tail may still have been written when it was read
+                // (a stack trace), and counted, as the same line can be logged several times in one millisecond.
+                const key = (log: LogEntry): string => `${log.ts}|${log.level}|${log.message.split('\n', 1)[0]}`;
+                const inTail = new Map<string, number>();
+                for (const log of tail) {
+                    inTail.set(key(log), (inTail.get(key(log)) || 0) + 1);
+                }
+                const older = result.entries.filter(log => {
+                    const count = inTail.get(key(log)) || 0;
+                    if (count) {
+                        inTail.set(key(log), count - 1);
+                        return false;
+                    }
+                    return true;
+                });
+                logs = filter(older)
+                    .concat(logs)
+                    .sort((a, b) => a.ts - b.ts);
+                // `searchLogs` returned only its newest matches. As long as `limit` lines are left in the window,
+                // they are the newest of the window; with fewer, older ones may be missing.
+                const oldestTs = rotated.oldestTs;
+                if (rotated.truncated && logs.length < limit && (oldestTs == null || oldestTs > fromTs)) {
+                    rotated.hint =
+                        `The log files hold more matching entries than searchLogs returns (only the newest ` +
+                        `${result.maxRows}), so entries between from_ts and oldestTs are missing, and no from_ts or ` +
+                        'to_ts brings them: searchLogs has no end of the window. Only filters that searchLogs applies ' +
+                        'itself do: a more severe level (one level and the more severe ones), an instance (e.g. ' +
+                        '"hm-rpc.0") instead of an adapter name, and a plain-text search instead of a regular expression.';
+                }
+            }
+        }
+        // Return the most recent `limit` matching lines.
+        if (logs.length > limit) {
+            logs = logs.slice(logs.length - limit);
+            // with the rotated files, the lines returned are complete only from the first one left on
+            if (rotated && oldestTs !== undefined) {
+                oldestTs = Math.max(oldestTs, logs[0].ts);
+            }
+        }
+        return {
+            logs: logs.map(log => ({
+                ts: log.ts,
+                level: log.level,
+                source: log.source,
+                message: log.message,
+                host: this.adapter.host,
+            })),
+            newestTs,
+            oldestTs,
+            fileSize,
+            ...(rotated ? { rotated } : {}),
+        };
+    }
+
+    /**
+     * Search the rotated log files of this host with the host command `searchLogs` (js-controller 8.0.0 or newer).
+     *
+     * `searchLogs` knows no end of the window and returns at most {@link SEARCH_LOGS_MAX_ROWS} entries, the newest
+     * ones. So every filter that it can apply exactly is sent along; the rest is filtered by the caller.
+     *
+     * @param params the filters of `get_logs`
+     * @param fromTs start of the window (ms)
+     * @param limit how many lines the caller returns
+     * @param tailMatches how many lines of the tail of the current file match already
+     * @param searchIsText `search` is a plain text, not a regular expression
+     * @returns the entries, or none if the host cannot search, and what the caller should tell about it
+     */
+    private async searchRotatedLogs(
+        params: LogFilter,
+        fromTs: number,
+        limit: number,
+        tailMatches: number,
+        searchIsText: boolean,
+    ): Promise<RotatedSearch> {
+        const host = this.adapter.host;
+        const hostObj = host
+            ? await this.adapter.getForeignObjectAsync(`system.host.${host}`, { user: this.user }).catch(() => null)
+            : null;
+        const version: string | undefined = hostObj?.common?.installedVersion;
+        if (!host || !version || compareVersions(version, SEARCH_LOGS_VERSION) < 0) {
+            // js-controller 7 does not answer an unknown command, the request would only end in a timeout
+            return {
+                info: {
+                    searched: false,
+                    hint:
+                        `The current log file does not reach back to from_ts. Older entries may be in the rotated log ` +
+                        `files, and reading them needs js-controller 8.0.0 or newer on host "${host || 'unknown'}" ${
+                            version
+                                ? `(installed: ${version}).`
+                                : '(its version could not be read, so the rotated files were not searched).'
+                        }`,
+                },
+            };
+        }
+
+        const message: { hours: number; level?: string; source?: string; text?: string; maxRows?: number } = {
+            // a little more than the window, the clock goes on until the host reads the message
+            hours: Math.max(1, (Date.now() - fromTs + 60_000) / 3_600_000),
+        };
+        let exact = true;
+        const levels = params.level || [];
+        if (levels.length) {
+            // `searchLogs` takes a minimum level: the least severe one of the list
+            const minimum = LOG_LEVELS.findIndex(level => levels.includes(level));
+            message.level = LOG_LEVELS[minimum];
+            exact &&= LOG_LEVELS.slice(minimum).every(level => levels.includes(level));
+        }
+        if (params.adapter) {
+            // `searchLogs` compares the source exactly, so only an instance can be sent. Not a host: `get_logs` also
+            // returns its compact groups (`host.<name>.compactgroup<n>`), as for any other prefix.
+            if (/^[-\w]+\.\d+$/.test(params.adapter)) {
+                message.source = params.adapter;
+            } else {
+                exact = false;
+            }
+        }
+        if (params.search) {
+            if (searchIsText) {
+                message.text = params.search;
+            } else {
+                exact = false;
+            }
+        }
+        // The newest matches come first: with an end of the window or a filter that is applied here, the newest
+        // `limit` matches of `searchLogs` may all be dropped, so ask for as many as possible. Otherwise `limit` is
+        // enough plus what is dropped as part of the tail: the matches of the tail and those logged since it was read.
+        const maxRows =
+            exact && params.to_ts === undefined
+                ? Math.min(2 * limit + tailMatches, SEARCH_LOGS_MAX_ROWS)
+                : SEARCH_LOGS_MAX_ROWS;
+        message.maxRows = maxRows;
+
+        let answer: unknown;
+        try {
+            answer = await new Promise<unknown>((resolve, reject) => {
+                const timer = setTimeout(
+                    () =>
+                        reject(
+                            new Error(`Host "${host}" did not answer "searchLogs" in ${SEARCH_LOGS_TIMEOUT / 1000} s`),
+                        ),
+                    SEARCH_LOGS_TIMEOUT,
+                );
+                this.adapter.sendToHost(`system.host.${host}`, 'searchLogs', message, (result: unknown) => {
+                    clearTimeout(timer);
+                    const error = result && typeof result === 'object' && 'error' in result ? result.error : undefined;
+                    if (error) {
+                        reject(new Error(typeof error === 'string' ? error : JSON.stringify(error)));
+                    } else {
+                        resolve(result);
+                    }
+                });
+            });
+        } catch (e) {
+            return {
+                info: {
+                    searched: false,
+                    hint: `The rotated log files could not be searched: ${e instanceof Error ? e.message : e}`,
+                },
+            };
+        }
+        const result: { lines?: unknown; truncated?: unknown; files?: unknown } =
+            answer && typeof answer === 'object' ? answer : {};
+        const lines: unknown[] = Array.isArray(result.lines) ? result.lines : [];
+        // An entry of several lines (a stack trace) comes as one string joined by \n. Parse each string on its own:
+        // the host recognizes the first line of an entry more widely than `parseLogLines` (e.g. without ms), and a
+        // first line not understood here must not be attached to the entry before it.
+        const entries = lines.flatMap(line => (typeof line === 'string' ? this.parseLogLines(line.split('\n')) : []));
+        const info: RotatedInfo = {
+            searched: true,
+            files: typeof result.files === 'number' ? result.files : undefined,
+            truncated: !!result.truncated,
+        };
+        let completeFrom: number | undefined;
+        if (info.truncated) {
+            info.oldestTs = entries.length ? entries[0].ts : null;
+            completeFrom = entries.length ? entries[0].ts : undefined;
+        } else {
+            // Everything of the window that is in the log files was returned. Tell if the files do not reach back to
+            // from_ts: the host deletes them after some days, and an empty result must not read as "nothing logged".
+            const oldest = await this.oldestLogFileDay(host);
+            completeFrom = oldest && oldest.ts > fromTs ? oldest.ts : fromTs;
+            if (oldest && oldest.ts > fromTs) {
+                info.logsFrom = oldest.ts;
+                info.hint =
+                    `The log files of host "${host}" begin on ${oldest.day}` +
+                    ' (logsFrom): the host keeps them only for some days (log.maxDays of js-controller, 7 by ' +
+                    'default), so nothing is known about the time between from_ts and logsFrom.';
+            }
+        }
+        return { entries, info, completeFrom, maxRows, exact };
+    }
+
+    /**
+     * The day of the oldest log file of a host, from the names of the files (`iobroker.2026-12-09.log.gz`).
+     *
+     * @param host name of the host
+     * @returns that day as written in the name and its start in local time, or nothing if the host does not list
+     *          its files
+     */
+    private async oldestLogFileDay(host: string): Promise<{ day: string; ts: number } | undefined> {
+        let list: unknown;
+        try {
+            const result: unknown = await this.hostRequest(host, 'getLogFiles', {});
+            list = result && typeof result === 'object' && 'list' in result ? result.list : undefined;
+        } catch {
+            return undefined;
+        }
+        let oldest: { day: string; ts: number } | undefined;
+        for (const file of Array.isArray(list) ? list : []) {
+            const name: unknown = file && typeof file === 'object' && 'fileName' in file ? file.fileName : undefined;
+            const match =
+                typeof name === 'string' ? name.match(/\.(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.log(?:\.gz)?$/) : null;
+            if (match) {
+                const ts = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+                if (!oldest || ts < oldest.ts) {
+                    oldest = { day: `${match[1]}-${match[2]}-${match[3]}`, ts };
+                }
+            }
+        }
+        return oldest;
     }
 
     /**

@@ -224,6 +224,12 @@ function createMockAdapter() {
         '4096',
     ];
     /**
+     * `searchLogs` messages sent to a host (js-controller 8), and how the simulated host answers: `answer(message)`
+     * returns the result, `{ error }` or `undefined` for no answer. Without `answer` the host does not know the
+     * command, like js-controller 7. `files`: the names `getLogFiles` lists.
+     */
+    const logSearch = { sent: [], answer: null, files: null };
+    /**
      * `cmdExec` messages sent to a host (`install_package`), and how the simulated host answers:
      * with `exitCode`, or not at all when `reply` is false.
      */
@@ -546,6 +552,18 @@ function createMockAdapter() {
                 }
                 return;
             }
+            if (command === 'getLogFiles' && logSearch.files) {
+                callback({ list: logSearch.files.map(fileName => ({ fileName, size: 100 })) });
+                return;
+            }
+            if (command === 'searchLogs' && logSearch.answer) {
+                logSearch.sent.push({ host, ...message });
+                const answer = logSearch.answer(message);
+                if (answer !== undefined) {
+                    setImmediate(() => callback(answer));
+                }
+                return;
+            }
             callback({ error: `unknown command ${command}` });
         },
         requireLog(enabled) {
@@ -625,6 +643,7 @@ function createMockAdapter() {
         subscriptions,
         permissions,
         cmdExec,
+        logSearch,
         extended,
         messages,
         hostLogs,
