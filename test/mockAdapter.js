@@ -252,6 +252,13 @@ function createMockAdapter() {
             },
         },
     };
+    /** The `iobroker.json` the host returns for `sendToHost('readBaseSettings')` */
+    const hostConfig = {
+        objects: { type: 'jsonl', host: '127.0.0.1', port: 9001 },
+        states: { type: 'jsonl', host: '127.0.0.1', port: 9000 },
+    };
+    /** The passwords `checkPasswordAsync` accepts, per user name */
+    const passwords = { admin: 'secret' };
     const listeners = {};
     const subscriptions = { states: [], objects: [], log: [] };
     /** Merged group permissions per user, as returned by `calculatePermissionsAsync`. */
@@ -509,6 +516,10 @@ function createMockAdapter() {
                 callback(hostLogs.slice());
                 return;
             }
+            if (command === 'readBaseSettings') {
+                callback({ config: JSON.parse(JSON.stringify(hostConfig)), isActive: true });
+                return;
+            }
             if (command === 'getNotifications') {
                 callback({ result: JSON.parse(JSON.stringify(notifications)) });
                 return;
@@ -597,6 +608,12 @@ function createMockAdapter() {
         calculatePermissionsAsync(user) {
             return Promise.resolve(JSON.parse(JSON.stringify(permissions[user] || { user, groups: [] })));
         },
+        checkPasswordAsync(user, password) {
+            return Promise.resolve([
+                passwords[user] !== undefined && passwords[user] === password,
+                `system.user.${user}`,
+            ]);
+        },
     };
 
     return {
@@ -611,6 +628,8 @@ function createMockAdapter() {
         extended,
         messages,
         hostLogs,
+        hostConfig,
+        passwords,
     };
 }
 

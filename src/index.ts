@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import os from 'node:os';
 import net from 'node:net';
 import dns from 'node:dns';
@@ -332,6 +332,7 @@ const DIAGNOSIS_SCOPES = [
     'backup',
     'notifications',
     'logs',
+    'security',
     'orphans',
 ] as const;
 type DiagnosisScope = (typeof DIAGNOSIS_SCOPES)[number];
@@ -361,6 +362,12 @@ const LOG_ERROR_HOURS = 24;
 const MEMORY_WARNING_PERCENT = 90;
 /** Free disk space below this share is reported, if the host has no `diskWarning` */
 const DEFAULT_DISK_WARNING_PERCENT = 5;
+/** A certificate that expires within this many days is reported */
+const CERTIFICATE_WARNING_DAYS = 14;
+/** The password js-controller gives the user `admin` at the installation */
+const DEFAULT_ADMIN_PASSWORD = 'iobroker';
+/** How many names a finding of the security check lists at most */
+const SECURITY_LIST_COUNT = 10;
 
 /** What `replace_id` changes, grouped by object or file, and what it leaves */
 interface ReplacementPlan {
@@ -3430,6 +3437,10 @@ export default class McpServer {
                     `old backups (backitup, older than ${BACKUP_MAX_AGE_DAYS} days), system notifications and ` +
                     `the errors in the log of the last ${LOG_ERROR_HOURS} hours. Each finding has severity ` +
                     '(error, warning, info), scope, the ID it is about and a message; sorted by severity. ' +
+                    '"security" (administrators only) reports web servers reachable from the network without ' +
+                    'login or HTTPS, expired certificates, database servers open to the network, the default ' +
+                    'password of the user admin, the members of the group administrator, registered OAuth ' +
+                    'clients and open MCP sessions; it returns no passwords or keys. ' +
                     '`scope` limits the checks; "orphans" (states without object, reads every state) is only ' +
                     'checked when named.',
                 inputSchema: {
@@ -6353,7 +6364,11 @@ export default class McpServer {
         findings: Finding[];
         failed?: { scope: DiagnosisScope; error: string }[];
     }> {
-        const wanted = scopes.length ? [...new Set(scopes)] : DIAGNOSIS_SCOPES.filter(scope => scope !== 'orphans');
+        let wanted = scopes.length ? [...new Set(scopes)] : DIAGNOSIS_SCOPES.filter(scope => scope !== 'orphans');
+        if (!scopes.length && !(await this.isAdministrator())) {
+            // Only for administrators: named, the check fails with the reason, otherwise it is left out
+            wanted = wanted.filter(scope => scope !== 'security');
+        }
         const objects = new Map<string, ioBroker.Object>();
         if (wanted.some(scope => !['notifications', 'logs', 'orphans'].includes(scope))) {
             const list = await this.adapter.getObjectListAsync(
@@ -6377,6 +6392,7 @@ export default class McpServer {
             backup: () => this.diagnoseBackup(objects),
             notifications: () => this.diagnoseNotifications(),
             logs: () => this.diagnoseLogs(),
+            security: () => this.diagnoseSecurity(objects),
             orphans: () => this.diagnoseOrphans(),
         };
         const findings: Finding[] = [];
@@ -6725,6 +6741,386 @@ export default class McpServer {
             message: `${source} logged ${count} error(s) in the last ${LOG_ERROR_HOURS} hours`,
             details: last.length > 300 ? `${last.slice(0, 300)}...` : last,
         }));
+    }
+
+    /** Whether the user of the request is an administrator: `admin` or a member of the group administrator. */
+    private async isAdministrator(): Promise<boolean> {
+        if (this.user === 'system.user.admin') {
+            return true;
+        }
+        const permissions = await this.adapter.calculatePermissionsAsync(this.user, []);
+        return !!permissions.groups?.includes('system.group.administrator');
+    }
+
+    /** Whether only the host itself can reach this address. */
+    private static isLoopback(address: string): boolean {
+        return /^(127\.|::ffff:127\.)/.test(address) || address === '::1' || address === 'localhost';
+    }
+
+    /** Whether a bind address means all interfaces. */
+    private static isAnyAddress(address: string): boolean {
+        return !address || address === '0.0.0.0' || address === '::';
+    }
+
+    /** The first {@link SECURITY_LIST_COUNT} names and how many more there are. */
+    private static nameList(names: string[]): string {
+        const more = names.length - SECURITY_LIST_COUNT;
+        return names.slice(0, SECURITY_LIST_COUNT).join(', ') + (more > 0 ? ` and ${more} more` : '');
+    }
+
+    /**
+     * The security of the installation: web servers, certificates, databases, users, OAuth clients and MCP sessions.
+     * It reads the settings of the hosts and checks the password of `admin`, so it is only for administrators. No
+     * password, key or token is returned.
+     */
+    private async diagnoseSecurity(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        if (!(await this.isAdministrator())) {
+            throw new Error(
+                `permissionError: the security check is only for administrators, "${this.user}" is not in the ` +
+                    'group administrator',
+            );
+        }
+        return [
+            ...McpServer.securityWebServers(objects),
+            ...McpServer.securityCertificates(objects),
+            ...(await this.securityDatabases(objects)),
+            ...(await this.securityUsers(objects)),
+            ...(await this.securitySessions(objects)),
+        ];
+    }
+
+    /**
+     * Enabled instances with a web server of their own (`bind` and `port` in their settings, and `auth` or `secure`)
+     * that can be reached from the network without login, or with login but without HTTPS. An instance that runs in
+     * a web instance (`webInstance`) is checked with that one. An address made public (`publicUrl`, for OAuth) at
+     * the instance or at an extension that runs in it makes the finding more severe.
+     */
+    private static securityWebServers(objects: Map<string, ioBroker.Object>): Finding[] {
+        const instances = [...objects.values()].filter(obj => obj.type === 'instance' && obj.common?.enabled);
+        const administrators: string[] =
+            (objects.get('system.group.administrator')?.common as ioBroker.GroupCommon | undefined)?.members || [];
+        const findings: Finding[] = [];
+        for (const obj of instances) {
+            const native = (obj.native || {}) as Record<string, any>;
+            if (
+                typeof native.bind !== 'string' ||
+                native.port === undefined ||
+                native.port === '' ||
+                !('auth' in native || 'secure' in native) ||
+                native.webInstance ||
+                McpServer.isLoopback(native.bind)
+            ) {
+                continue;
+            }
+            const id = obj._id.replace(/^system\.adapter\./, '');
+            const where = `${McpServer.isAnyAddress(native.bind) ? 'on all interfaces' : `on ${native.bind}`} (port ${native.port})`;
+            const publicUrl: string | undefined =
+                native.publicUrl ||
+                instances
+                    .map(other => other.native as Record<string, any> | undefined)
+                    .find(other => other?.publicUrl && (other.webInstance === id || other.webInstance === '*'))
+                    ?.publicUrl;
+            const publicly = publicUrl ? `, and its public address is ${publicUrl}` : '';
+            if (!native.auth) {
+                const user =
+                    typeof native.defaultUser === 'string' && native.defaultUser
+                        ? McpServer.toUserId(native.defaultUser)
+                        : undefined;
+                const asAdministrator = user === 'system.user.admin' || (!!user && administrators.includes(user));
+                const runsAs = user
+                    ? `: every request runs as ${user.replace(/^system\.user\./, '')}${asAdministrator ? ', an administrator' : ''}`
+                    : '';
+                findings.push({
+                    severity: publicUrl ? 'error' : 'warning',
+                    scope: 'security',
+                    id,
+                    message: `${id} listens ${where} without authentication${runsAs}${publicly}`,
+                });
+            } else if (!native.secure) {
+                findings.push({
+                    severity: publicUrl ? 'warning' : 'info',
+                    scope: 'security',
+                    id,
+                    message: `${id} listens ${where} with authentication but without HTTPS: passwords and tokens are sent unencrypted${publicly}`,
+                });
+            }
+        }
+        return findings;
+    }
+
+    /**
+     * Certificates of the enabled instances with HTTPS that expired or expire soon: the one named in `certPublic`,
+     * or with `leCollection` the collections of Let's Encrypt (acme adapter), both in `system.certificates`.
+     * A certificate given as a path to a file is not checked.
+     */
+    private static securityCertificates(objects: Map<string, ioBroker.Object>): Finding[] {
+        const stored = (objects.get('system.certificates')?.native || {}) as {
+            certificates?: Record<string, unknown>;
+            collections?: Record<string, { cert?: unknown; tsExpires?: unknown } | undefined>;
+        };
+        const named = new Map<string, string[]>();
+        const collections = new Map<string, string[]>();
+        const add = (map: Map<string, string[]>, name: string, id: string): void => {
+            map.set(name, [...(map.get(name) || []), id]);
+        };
+        for (const obj of objects.values()) {
+            const native = (obj.native || {}) as Record<string, any>;
+            if (obj.type !== 'instance' || !obj.common?.enabled || !native.secure || native.webInstance) {
+                continue;
+            }
+            const id = obj._id.replace(/^system\.adapter\./, '');
+            const used = native.leCollection
+                ? (typeof native.leCollection === 'string'
+                      ? [native.leCollection]
+                      : Object.keys(stored.collections || {})
+                  ).filter(name => stored.collections?.[name])
+                : [];
+            for (const name of used) {
+                add(collections, name, id);
+            }
+            // without a collection the instance uses its own certificate
+            if (!used.length && typeof native.certPublic === 'string' && native.certPublic) {
+                add(named, native.certPublic, id);
+            }
+        }
+        const findings: Finding[] = [];
+        const check = (what: string, users: string[], pem: unknown, expires?: unknown): void => {
+            let validTo = NaN;
+            if (typeof pem === 'string' && pem.includes('-----BEGIN CERTIFICATE-----')) {
+                try {
+                    validTo = Date.parse(new X509Certificate(pem).validTo);
+                } catch {
+                    // not readable: the time stored with a collection is taken, if any
+                }
+            }
+            if (isNaN(validTo) && typeof expires === 'number') {
+                validTo = expires;
+            }
+            if (isNaN(validTo)) {
+                return;
+            }
+            const date = new Date(validTo).toISOString().slice(0, 10);
+            const days = Math.floor((validTo - Date.now()) / 86_400_000);
+            if (validTo <= Date.now()) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'security',
+                    id: 'system.certificates',
+                    message: `${what} of ${users.join(', ')} expired on ${date}`,
+                });
+            } else if (days < CERTIFICATE_WARNING_DAYS) {
+                findings.push({
+                    severity: 'warning',
+                    scope: 'security',
+                    id: 'system.certificates',
+                    message: `${what} of ${users.join(', ')} expires on ${date}, in ${days} day(s)`,
+                });
+            }
+        };
+        for (const [name, users] of named) {
+            check(`The certificate "${name}"`, users, stored.certificates?.[name]);
+        }
+        for (const [name, users] of collections) {
+            const collection = stored.collections?.[name];
+            check(`The Let's Encrypt certificate "${name}"`, users, collection?.cert, collection?.tsExpires);
+        }
+        return findings;
+    }
+
+    /**
+     * The databases of objects and states in the settings of each running host (`iobroker.json`, read with the host
+     * command `readBaseSettings`). The database server of js-controller (jsonl, file) knows no password, so one that
+     * listens on the network lets everybody there read and change everything; a Redis that is not on the host
+     * itself should have a password. Only whether a password is set is looked at.
+     */
+    private async securityDatabases(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const hosts = [...objects.values()].filter(obj => obj.type === 'host');
+        const alive = await this.readStates(hosts.map(obj => `${obj._id}.alive`));
+        const findings: Finding[] = [];
+        for (const obj of hosts) {
+            // a host that does not run is reported by the check "hosts"
+            if (!alive[`${obj._id}.alive`]?.val) {
+                continue;
+            }
+            const host = obj._id.replace(/^system\.host\./, '');
+            let config: Record<string, any> | undefined;
+            try {
+                config = (await this.hostRequest(host, 'readBaseSettings', null))?.config;
+            } catch (e) {
+                findings.push({
+                    severity: 'info',
+                    scope: 'security',
+                    id: obj._id,
+                    message: `The database settings of ${host} cannot be read: ${e instanceof Error ? e.message : String(e)}`,
+                });
+                continue;
+            }
+            // The addresses of the host tell its own database server from the one of another host it connects to
+            const own = new Set<string>();
+            const interfaces = ((obj.native as Record<string, any>)?.hardware?.networkInterfaces || {}) as Record<
+                string,
+                { address?: string }[] | undefined
+            >;
+            for (const list of Object.values(interfaces)) {
+                for (const one of list || []) {
+                    if (one?.address) {
+                        own.add(one.address);
+                    }
+                }
+            }
+            const multihost = !!config?.multihostService?.enabled;
+            for (const kind of ['objects', 'states'] as const) {
+                const db = config?.[kind] as
+                    | {
+                          type?: string;
+                          host?: string | string[];
+                          port?: number | number[];
+                          options?: { auth_pass?: unknown };
+                      }
+                    | undefined;
+                if (!db) {
+                    continue;
+                }
+                const addresses = (Array.isArray(db.host) ? db.host : [db.host ?? '']).map(String);
+                const port = Array.isArray(db.port) ? db.port.join(', ') : db.port;
+                if (db.type === 'jsonl' || db.type === 'file') {
+                    const address = addresses[0];
+                    const all = McpServer.isAnyAddress(address);
+                    if (McpServer.isLoopback(address) || (!all && !own.has(address))) {
+                        continue;
+                    }
+                    findings.push({
+                        severity: multihost ? 'warning' : 'error',
+                        scope: 'security',
+                        id: obj._id,
+                        message:
+                            `The ${kind} database of ${host} (${db.type}) listens ${all ? 'on all interfaces' : `on ${address}`} ` +
+                            `(port ${port}) without password: everyone in the network can read and change all ${kind}${
+                                multihost
+                                    ? '. Multihost needs it; only the other hosts should reach the port (firewall)'
+                                    : ''
+                            }`,
+                    });
+                } else if (
+                    db.type === 'redis' &&
+                    !db.options?.auth_pass &&
+                    addresses.some(address => !McpServer.isLoopback(address))
+                ) {
+                    findings.push({
+                        severity: 'warning',
+                        scope: 'security',
+                        id: obj._id,
+                        message: `${host} uses the Redis ${kind} database at ${addresses.join(', ')} (port ${port}) without password`,
+                    });
+                }
+            }
+        }
+        return findings;
+    }
+
+    /** The members of the group administrator, and whether the user admin still has the default password. */
+    private async securityUsers(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const findings: Finding[] = [];
+        const members: string[] =
+            (objects.get('system.group.administrator')?.common as ioBroker.GroupCommon | undefined)?.members || [];
+        const enabled = members.filter(id => {
+            const user = objects.get(id);
+            return user?.type === 'user' && user.common?.enabled !== false;
+        });
+        if (enabled.length) {
+            findings.push({
+                severity: 'info',
+                scope: 'security',
+                id: 'system.group.administrator',
+                message: `${enabled.length} user(s) are administrators: ${McpServer.nameList(enabled.map(id => id.replace(/^system\.user\./, '')))}`,
+            });
+        }
+        const admin = objects.get('system.user.admin');
+        if (admin?.type === 'user' && admin.common?.enabled !== false) {
+            // js-controller compares the password; the hash is not read here
+            const answer: unknown = await this.adapter.checkPasswordAsync('admin', DEFAULT_ADMIN_PASSWORD);
+            if (Array.isArray(answer) ? answer[0] === true : answer === true) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'security',
+                    id: 'system.user.admin',
+                    message: 'The user admin still has the default password of the installation',
+                });
+            }
+        }
+        return findings;
+    }
+
+    /**
+     * The OAuth clients registered at the web servers (`<instance>.oauth.clients.<id>`), and the open MCP sessions
+     * the MCP servers report in `<prefix>.clients`.
+     */
+    private async securitySessions(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const findings: Finding[] = [];
+        const clients = new Map<string, string[]>();
+        for (const obj of objects.values()) {
+            const instance = obj._id.match(/^([^.]+\.\d+)\.oauth\.clients\.[^.]+$/)?.[1];
+            const client = (obj.native as Record<string, any> | undefined)?.client;
+            if (!instance || !client?.client_id) {
+                continue;
+            }
+            const hosts = [
+                ...new Set(
+                    (Array.isArray(client.redirect_uris) ? client.redirect_uris : []).map((uri: unknown) => {
+                        try {
+                            return new URL(String(uri)).host;
+                        } catch {
+                            return '';
+                        }
+                    }),
+                ),
+            ].filter(Boolean);
+            const name = String(client.client_name || client.client_id);
+            clients.set(instance, [
+                ...(clients.get(instance) || []),
+                hosts.length ? `${name} (${hosts.join(', ')})` : name,
+            ]);
+        }
+        for (const [instance, names] of clients) {
+            findings.push({
+                severity: 'info',
+                scope: 'security',
+                id: instance,
+                message: `${names.length} OAuth client(s) are registered at ${instance}: ${McpServer.nameList(names)}`,
+            });
+        }
+        const ids = [...objects.keys()].filter(
+            id =>
+                id.endsWith('.clients') &&
+                objects.get(id)?.type === 'state' &&
+                objects.has(`${id.slice(0, -'.clients'.length)}.sessions`),
+        );
+        const states = await this.readStates(ids);
+        for (const id of ids) {
+            let sessions: unknown;
+            try {
+                sessions = JSON.parse(String(states[id]?.val ?? '[]'));
+            } catch {
+                continue;
+            }
+            if (!Array.isArray(sessions) || !sessions.length) {
+                continue;
+            }
+            const prefix = id.slice(0, -'.clients'.length);
+            const names = (sessions as Partial<McpClientInfo>[]).map(
+                session =>
+                    `${session.user} with ${session.client}${
+                        session.since ? ` since ${new Date(session.since).toISOString().slice(0, 16)}Z` : ''
+                    }`,
+            );
+            findings.push({
+                severity: 'info',
+                scope: 'security',
+                id: prefix,
+                message: `${sessions.length} MCP session(s) are open at ${prefix}: ${McpServer.nameList(names)}`,
+            });
+        }
+        return findings;
     }
 
     /** States without object (left over from deleted objects or instances). */

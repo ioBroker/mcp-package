@@ -9,6 +9,33 @@ const { McpServer } = require('../build/index.js');
 const { createMockAdapter } = require('./mockAdapter');
 const { startMcp, call, callOk } = require('./helpers');
 
+/** A self-signed certificate that was valid in January 2020 */
+const EXPIRED_CERTIFICATE = [
+    '-----BEGIN CERTIFICATE-----',
+    'MIIBRDCB6qADAgECAgEBMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD2V4cGlyZWQu',
+    'ZXhhbXBsZTAeFw0yMDAxMDEwMDAwMDBaFw0yMDAyMDEwMDAwMDBaMBoxGDAWBgNV',
+    'BAMMD2V4cGlyZWQuZXhhbXBsZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIz+',
+    'z5vj/HfSTkVRSvUOF+GibtPELc13C3mZZasLGacR9XgLvjWRUcRHeBhTXr/XfjUq',
+    'usPnyNJU8axhDhENj2qjITAfMB0GA1UdDgQWBBQaVf7Ap0m44mkRE4RRJnFH3fMf',
+    'CzAKBggqhkjOPQQDAgNJADBGAiEA9/2gpBtTXx77ITBHhy/6UA5PMABzUQbExkhZ',
+    'gGz7ytgCIQDIQYqVlASeaAEwq+sYfgRjTkBPx+TfY5ZgtrSdUh44KQ==',
+    '-----END CERTIFICATE-----',
+].join('\n');
+/** A self-signed certificate that is valid until 2126 */
+const VALID_CERTIFICATE = [
+    '-----BEGIN CERTIFICATE-----',
+    'MIIBiDCCAS2gAwIBAgIULoxxOOUbCf4KvwNP5p6nM1XM72QwCgYIKoZIzj0EAwIw',
+    'GDEWMBQGA1UEAwwNdmFsaWQuZXhhbXBsZTAgFw0yNjEyMTYwOTI3MzFaGA8yMTI2',
+    'MTEyMjA5MjczMVowGDEWMBQGA1UEAwwNdmFsaWQuZXhhbXBsZTBZMBMGByqGSM49',
+    'AgEGCCqGSM49AwEHA0IABIz+z5vj/HfSTkVRSvUOF+GibtPELc13C3mZZasLGacR',
+    '9XgLvjWRUcRHeBhTXr/XfjUqusPnyNJU8axhDhENj2qjUzBRMB0GA1UdDgQWBBQa',
+    'Vf7Ap0m44mkRE4RRJnFH3fMfCzAfBgNVHSMEGDAWgBQaVf7Ap0m44mkRE4RRJnFH',
+    '3fMfCzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCe+9R2tz4+',
+    'UaNn3GfarmspkUjKpFvpg4VG47YNT4Q0IAIhALz5piidcJ1A0Ea8JQ1WgeC3e2Cn',
+    'PrRU/PDMyES7UbdW',
+    '-----END CERTIFICATE-----',
+].join('\n');
+
 /** Format a time like js-controller does in the log file (local time). */
 function logTime(ts) {
     const date = new Date(ts);
@@ -2250,6 +2277,182 @@ describe('diagnose', () => {
             ['The last ioBroker backup is 10 days old'],
         );
         assert.deepEqual(data.failed, [{ scope: 'logs', error: 'host does not answer' }]);
+    });
+
+    it('checks the security of the installation without returning secrets', async () => {
+        const { objects, states } = ctx;
+        const server = (id, native, common = {}) => ({
+            _id: `system.adapter.${id}`,
+            type: 'instance',
+            common: { name: id.split('.')[0], enabled: true, ...common },
+            native,
+        });
+        // web.0 is open to the network and runs as admin; the MCP runs in it and has a public address
+        objects['system.adapter.web.0'] = server('web.0', {
+            bind: '0.0.0.0',
+            port: 8082,
+            auth: false,
+            secure: false,
+            defaultUser: 'admin',
+        });
+        objects['system.adapter.mcp.0'] = server('mcp.0', {
+            bind: '0.0.0.0',
+            port: 8093,
+            auth: false,
+            secure: false,
+            webInstance: 'web.0',
+            publicUrl: 'https://home.example.com',
+        });
+        // admin.0 with login but without HTTPS; simple-api only for the host itself; rest-api is disabled
+        objects['system.adapter.admin.0'].native = { bind: '192.168.1.5', port: 8081, auth: true, secure: false };
+        objects['system.adapter.simple-api.0'] = server('simple-api.0', {
+            bind: '127.0.0.1',
+            port: 8087,
+            auth: false,
+            secure: false,
+        });
+        objects['system.adapter.rest-api.0'] = server(
+            'rest-api.0',
+            { bind: '0.0.0.0', port: 8093, auth: false },
+            {
+                enabled: false,
+            },
+        );
+        // HTTPS with an expired certificate, and with a valid one
+        objects['system.adapter.lovelace.0'] = server('lovelace.0', {
+            bind: '0.0.0.0',
+            port: 8091,
+            auth: true,
+            secure: true,
+            certPublic: 'old',
+            certPrivate: 'oldPrivate',
+        });
+        objects['system.adapter.web.1'] = server('web.1', {
+            bind: '0.0.0.0',
+            port: 8443,
+            auth: true,
+            secure: true,
+            certPublic: 'current',
+        });
+        objects['system.certificates'] = {
+            _id: 'system.certificates',
+            type: 'config',
+            common: { name: 'Certificates' },
+            native: {
+                certificates: { old: EXPIRED_CERTIFICATE, current: VALID_CERTIFICATE, oldPrivate: 'PRIVATE KEY 1234' },
+            },
+        };
+        // the objects database listens on all interfaces, the states database only on the host
+        ctx.hostConfig.objects.host = '0.0.0.0';
+        // admin has the default password; anna is an administrator too, old is disabled
+        ctx.passwords.admin = 'iobroker';
+        const user = (name, enabled = true) => ({
+            _id: `system.user.${name}`,
+            type: 'user',
+            common: { name, enabled, password: 'HASH-OF-THE-PASSWORD' },
+            native: {},
+        });
+        objects['system.user.admin'] = user('admin');
+        objects['system.user.anna'] = user('anna');
+        objects['system.user.old'] = user('old', false);
+        objects['system.group.administrator'] = {
+            _id: 'system.group.administrator',
+            type: 'group',
+            common: { name: 'Administrator', members: ['system.user.admin', 'system.user.anna', 'system.user.old'] },
+            native: {},
+        };
+        // an OAuth client of web.0 and an open MCP session
+        objects['web.0.oauth.clients.abc'] = {
+            _id: 'web.0.oauth.clients.abc',
+            type: 'config',
+            common: { name: 'Claude' },
+            native: {
+                client: {
+                    client_id: 'abc',
+                    client_name: 'Claude',
+                    redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+                },
+            },
+        };
+        objects['mcp.0.info.sessions'] = state('mcp.0.info.sessions', 'value', { type: 'number' });
+        objects['mcp.0.info.clients'] = state('mcp.0.info.clients', 'json', { type: 'string' });
+        states['mcp.0.info.clients'] = {
+            val: JSON.stringify([
+                { user: 'anna', client: 'Claude Code', since: Date.UTC(2026, 11, 16, 9, 30), lastRequest: null },
+            ]),
+            ack: true,
+            ts: Date.now(),
+        };
+
+        const data = await callOk(ctx.mcp, 'diagnose', { scope: ['security'] });
+        assert.equal(data.failed, undefined, JSON.stringify(data.failed));
+        const found = data.findings.map(finding => `${finding.severity} ${finding.id}: ${finding.message}`);
+        const expected = [
+            'error web.0: web.0 listens on all interfaces (port 8082) without authentication: every request runs as ' +
+                'admin, an administrator, and its public address is https://home.example.com',
+            'info admin.0: admin.0 listens on 192.168.1.5 (port 8081) with authentication but without HTTPS: ' +
+                'passwords and tokens are sent unencrypted',
+            'error system.certificates: The certificate "old" of lovelace.0 expired on 2020-02-01',
+            'error system.host.testhost: The objects database of testhost (jsonl) listens on all interfaces (port ' +
+                '9001) without password: everyone in the network can read and change all objects',
+            'info system.group.administrator: 2 user(s) are administrators: admin, anna',
+            'error system.user.admin: The user admin still has the default password of the installation',
+            'info web.0: 1 OAuth client(s) are registered at web.0: Claude (claude.ai)',
+            'info mcp.0.info: 1 MCP session(s) are open at mcp.0.info: anna with Claude Code since 2026-12-16T09:30Z',
+        ];
+        for (const line of expected) {
+            assert.ok(found.includes(line), `missing: ${line}\nfound:\n${found.join('\n')}`);
+        }
+        assert.equal(found.length, expected.length, `unexpected findings:\n${found.join('\n')}`);
+        const text = JSON.stringify(data);
+        for (const secret of ['PRIVATE KEY', 'HASH-OF-THE-PASSWORD', 'BEGIN CERTIFICATE', '"iobroker"']) {
+            assert.ok(!text.includes(secret), `the result contains ${secret}`);
+        }
+    });
+
+    it('reports a certificate that expires soon and a Redis database without password', async () => {
+        const { objects } = ctx;
+        objects['system.adapter.web.0'] = {
+            _id: 'system.adapter.web.0',
+            type: 'instance',
+            common: { name: 'web', enabled: true },
+            native: { bind: '0.0.0.0', port: 443, auth: true, secure: true, certPublic: 'own', leCollection: 'home' },
+        };
+        objects['system.certificates'] = {
+            _id: 'system.certificates',
+            type: 'config',
+            common: { name: 'Certificates' },
+            native: {
+                certificates: { own: EXPIRED_CERTIFICATE },
+                collections: { home: { cert: 'not a certificate', tsExpires: Date.now() + 3.5 * 86_400_000 } },
+            },
+        };
+        ctx.hostConfig.states = { type: 'redis', host: '10.0.0.2', port: 6379, options: { auth_pass: null } };
+        // a database server of another host (multihost): not this host's own
+        ctx.hostConfig.objects.host = '10.0.0.3';
+        const data = await callOk(ctx.mcp, 'diagnose', { scope: ['security'] });
+        assert.deepEqual(
+            data.findings.map(finding => `${finding.severity} ${finding.message.replace(/\d{4}-\d{2}-\d{2}/, 'DATE')}`),
+            [
+                'warning The Let\'s Encrypt certificate "home" of web.0 expires on DATE, in 3 day(s)',
+                'warning testhost uses the Redis states database at 10.0.0.2 (port 6379) without password',
+            ],
+        );
+    });
+
+    it('leaves the security check out for a user who is not an administrator, and refuses it when named', async () => {
+        await ctx.mcp.close();
+        const user = 'system.user.anna';
+        ctx = await startMcp({
+            defaultUser: user,
+            permissions: { user, groups: ['system.group.user'], object: { read: true, list: true } },
+        });
+        ctx.passwords.admin = 'iobroker';
+        const all = await callOk(ctx.mcp, 'diagnose', {});
+        assert.ok(!all.checked.includes('security'), JSON.stringify(all.checked));
+        const named = await callOk(ctx.mcp, 'diagnose', { scope: ['security'] });
+        assert.deepEqual(named.findings, []);
+        assert.match(named.failed[0].error, /^permissionError: the security check is only for administrators/);
     });
 });
 
