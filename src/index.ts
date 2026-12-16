@@ -126,6 +126,7 @@ const sendTo = (rights: Rights): boolean => !!rights.other?.sendto;
 const TOOL_RIGHTS: Record<string, (rights: Rights) => boolean> = {
     set_state: rights => !!rights.state?.write,
     set_states: rights => !!rights.state?.write,
+    start_backup: rights => !!rights.state?.write,
     set_object: objectWrite,
     create_state: objectWrite,
     create_scene: objectWrite,
@@ -512,6 +513,22 @@ const DEFAULT_START_TIMEOUT = 20;
 const START_LOG_LINES = 10;
 /** A log whose newest line is older than this (ms) gets a hint that it may no longer be written. */
 const STALE_LOG_AGE = 30 * 60_000;
+/** What `storage_usage` measures; "history" makes the history adapters count all their values */
+const STORAGE_SCOPES = ['objects', 'states', 'history'] as const;
+type StorageScope = (typeof STORAGE_SCOPES)[number];
+/** How many of the largest `storage_usage` lists by default */
+const STORAGE_TOP = 20;
+/** The instances of the history adapters `storage_usage` asks */
+const STORAGE_HISTORY = /^(history|sql|influxdb)\.\d+$/;
+/** How long a history adapter may count its values (ms): less than MCP clients wait for an answer */
+const HISTORY_STATISTICS_TIMEOUT = 50_000;
+/** The backups of backitup */
+const BACKUP_TYPES = ['iobroker', 'ccu'] as const;
+type BackupType = (typeof BACKUP_TYPES)[number];
+/** `list_backups` lists at most this many runs, and files per storage and type */
+const BACKUP_LIST_COUNT = 20;
+/** How long backitup may take to list the stored backups (ms); it asks every storage */
+const BACKUP_LIST_TIMEOUT = 50_000;
 /** The "everyone" read bit of an ioBroker ACL; the group and owner bits are shifted by 4 and 8. */
 const ACL_READ = 0x4;
 /** The "everyone" write bit of an ioBroker ACL; the group and owner bits are shifted by 4 and 8. */
@@ -3649,7 +3666,104 @@ export default class McpServer {
             },
         );
 
+        server.registerTool(
+            'storage_usage',
+            {
+                title: 'Show what fills the databases',
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description:
+                    'Show what fills the databases of ioBroker: the objects and the states per adapter instance ' +
+                    '(count and size as JSON, by object type) with the largest single objects and states (states ' +
+                    'without object are not counted, find_orphan_states finds them), and with ' +
+                    'scope "history" per history instance (history, sql, influxdb) the logged states with the most ' +
+                    'values and bytes. "history" makes each history adapter count all its stored values, which can ' +
+                    'take long on a large database, so it is only checked when named; it needs a history adapter ' +
+                    'that answers the message getDpStatistics.',
+                inputSchema: {
+                    scope: z
+                        .array(z.enum(STORAGE_SCOPES))
+                        .optional()
+                        .describe('What to measure (default: "objects" and "states")'),
+                    top: z
+                        .number()
+                        .int()
+                        .min(1)
+                        .max(100)
+                        .optional()
+                        .describe(
+                            `How many of the largest owners, objects, states and logged states (default ${STORAGE_TOP})`,
+                        ),
+                },
+            },
+            async ({ scope, top }) => {
+                try {
+                    return ok({ ok: true, data: await this.storageUsage(scope || [], top ?? STORAGE_TOP) });
+                } catch (e) {
+                    return fail(e);
+                }
+            },
+        );
+
+        server.registerTool(
+            'list_backups',
+            {
+                title: 'List the backups',
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description:
+                    'Show the backups of the backup adapter (backitup): whether a backup runs now and its progress, ' +
+                    'the last and the next run of the ioBroker backup and of the Homematic CCU backup, and the last ' +
+                    `runs with time, storage, size and error (at most ${BACKUP_LIST_COUNT}). With \`stored\` also ` +
+                    'the backup files in the storages (local, NAS, FTP, WebDAV, Dropbox, Google Drive, OneDrive), ' +
+                    'newest first; backitup takes a few seconds per storage for that.',
+                inputSchema: {
+                    instance: z.string().optional().describe('backitup instance (default: the first one)'),
+                    stored: z.boolean().optional().describe('Also list the backup files in the storages'),
+                    storage: z
+                        .string()
+                        .optional()
+                        .describe('Only the files of this storage, e.g. "local" or "dropbox" (implies stored)'),
+                },
+            },
+            async args => {
+                try {
+                    return ok({ ok: true, data: await this.listBackups(args) });
+                } catch (e) {
+                    return fail(e);
+                }
+            },
+        );
+
         if (this.config.allowSetState) {
+            server.registerTool(
+                'start_backup',
+                {
+                    title: 'Start a backup',
+                    annotations: {
+                        readOnlyHint: false,
+                        destructiveHint: false,
+                        idempotentHint: false,
+                        openWorldHint: false,
+                    },
+                    description:
+                        'Start a backup of the backup adapter (backitup) now: "iobroker" (the installation and, as ' +
+                        'set in backitup, its databases and other data) or "ccu" (a Homematic CCU). It runs for ' +
+                        'minutes in the background, also if its schedule is off, and deletes no older backups; ' +
+                        'list_backups shows whether it runs and its result. A backup that already runs is not ' +
+                        'started again.',
+                    inputSchema: {
+                        type: z.enum(BACKUP_TYPES).optional().describe('What to back up (default "iobroker")'),
+                        instance: z.string().optional().describe('backitup instance (default: the first one)'),
+                    },
+                },
+                async args => {
+                    try {
+                        return ok({ ok: true, data: await this.startBackup(args) });
+                    } catch (e) {
+                        return fail(e);
+                    }
+                },
+            );
+
             server.registerTool(
                 'clear_notifications',
                 {
@@ -5797,6 +5911,339 @@ export default class McpServer {
         }
         const text = (value: unknown): string => (typeof value === 'string' ? value : JSON.stringify(value));
         return text(actual) === text(expected);
+    }
+
+    /**
+     * Who an object or state belongs to, for `storage_usage`: the adapter instance ("hue.0", also for
+     * "system.adapter.hue.0.alive"), the host, "script.js", "enum" or the first part of the ID.
+     */
+    private static storageOwner(id: string): string {
+        const instance = id.match(/^system\.adapter\.([^.]+\.\d+)(?:\.|$)/)?.[1];
+        if (instance) {
+            return instance;
+        }
+        const host = id.match(/^(system\.host\.[^.]+)/)?.[1];
+        if (host) {
+            return host;
+        }
+        if (id.startsWith('script.js.')) {
+            return 'script.js';
+        }
+        return id.match(/^([^.]+\.\d+)(?:\.|$)/)?.[1] || id.split('.')[0];
+    }
+
+    /** Count and size per owner, and the largest single entries, of objects or states. */
+    private static storageTally(
+        entries: Iterable<[string, unknown]>,
+        top: number,
+    ): {
+        count: number;
+        bytes: number;
+        owners: number;
+        byOwner: { owner: string; count: number; bytes: number }[];
+        largest: { id: string; bytes: number }[];
+    } {
+        const owners = new Map<string, { count: number; bytes: number }>();
+        const sizes: { id: string; bytes: number }[] = [];
+        let count = 0;
+        let bytes = 0;
+        for (const [id, value] of entries) {
+            const size = Buffer.byteLength(JSON.stringify(value) ?? '');
+            count++;
+            bytes += size;
+            const owner = McpServer.storageOwner(id);
+            const sum = owners.get(owner) || { count: 0, bytes: 0 };
+            sum.count++;
+            sum.bytes += size;
+            owners.set(owner, sum);
+            sizes.push({ id, bytes: size });
+        }
+        return {
+            count,
+            bytes,
+            owners: owners.size,
+            byOwner: [...owners]
+                .map(([owner, sum]) => ({ owner, ...sum }))
+                .sort((a, b) => b.bytes - a.bytes)
+                .slice(0, top),
+            largest: sizes.sort((a, b) => b.bytes - a.bytes).slice(0, top),
+        };
+    }
+
+    /**
+     * What fills the databases: objects and states per owner with the largest ones, and the statistics of the
+     * history adapters. A part that fails is named in `failed`, the others are still measured.
+     *
+     * @param scopes what to measure; none: objects and states
+     * @param top how many of the largest to list
+     */
+    private async storageUsage(scopes: StorageScope[], top: number): Promise<Record<string, unknown>> {
+        const wanted = scopes.length ? [...new Set(scopes)] : STORAGE_SCOPES.filter(scope => scope !== 'history');
+        const result: Record<string, unknown> = { checked: wanted };
+        const failed: { scope: StorageScope; instance?: string; error: string }[] = [];
+        const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+        if (wanted.includes('objects')) {
+            try {
+                const list = await this.adapter.getObjectListAsync(
+                    { startkey: '', endkey: '香' },
+                    { sorted: true, user: this.user },
+                );
+                const byType: Record<string, number> = {};
+                const objects: [string, unknown][] = [];
+                for (const row of list.rows) {
+                    const obj = row.value;
+                    if (!obj?._id || obj._id.startsWith('_design/')) {
+                        continue;
+                    }
+                    byType[obj.type] = (byType[obj.type] || 0) + 1;
+                    objects.push([obj._id, obj]);
+                }
+                result.objects = { ...McpServer.storageTally(objects, top), byType };
+            } catch (e) {
+                failed.push({ scope: 'objects', error: message(e) });
+            }
+        }
+
+        if (wanted.includes('states')) {
+            try {
+                const states = await this.adapter.getForeignStatesAsync('*', { user: this.user });
+                result.states = McpServer.storageTally(
+                    Object.entries(states || {}).filter(([, state]) => state),
+                    top,
+                );
+            } catch (e) {
+                failed.push({ scope: 'states', error: message(e) });
+            }
+        }
+
+        if (wanted.includes('history')) {
+            const view = await this.adapter.getObjectViewAsync(
+                'system',
+                'instance',
+                { startkey: 'system.adapter.', endkey: 'system.adapter.香' },
+                { user: this.user },
+            );
+            const instances = view.rows
+                .map(row => row.value)
+                .filter(obj => obj?.common?.enabled && STORAGE_HISTORY.test(obj._id.replace(/^system\.adapter\./, '')));
+            if (!instances.length) {
+                failed.push({ scope: 'history', error: 'No history adapter (history, sql, influxdb) is enabled' });
+            } else {
+                await this.assertOtherPermission('sendto', 'ask the history adapters for their statistics');
+            }
+            result.history = (
+                await Promise.all(
+                    instances.map(async obj => {
+                        const instance = { id: obj._id.replace(/^system\.adapter\./, ''), obj };
+                        try {
+                            return await this.historyStatistics(instance, top);
+                        } catch (e) {
+                            failed.push({ scope: 'history', instance: instance.id, error: message(e) });
+                            return null;
+                        }
+                    }),
+                )
+            ).filter(Boolean);
+        }
+        return { ...result, ...(failed.length ? { failed } : {}) };
+    }
+
+    /**
+     * The statistics of a history instance (message `getDpStatistics` of history, sql and influxdb): how many logged
+     * states, values and bytes, and the states with the most of them. sql estimates the bytes, influxdb has none.
+     */
+    private async historyStatistics(
+        instance: { id: string; obj: ioBroker.InstanceObject },
+        top: number,
+    ): Promise<Record<string, unknown>> {
+        if (!(await this.answersCommand(instance, 'getDpStatistics'))) {
+            throw new Error(
+                `${instance.id} cannot count its values: it does not answer the message getDpStatistics (an older ` +
+                    'version)',
+            );
+        }
+        const answer = (await this.adapter.sendToAsync(
+            instance.id,
+            'getDpStatistics',
+            {},
+            { timeout: HISTORY_STATISTICS_TIMEOUT, user: this.user },
+        )) as {
+            error?: string;
+            result?: Record<string, unknown>[];
+            summary?: Record<string, unknown>;
+        } | null;
+        if (!answer || answer.error || !Array.isArray(answer.result)) {
+            throw new Error(answer?.error || `${instance.id} did not answer getDpStatistics`);
+        }
+        const size = (entry: Record<string, unknown>): number | undefined => {
+            const bytes = entry.bytes ?? entry.estimatedBytes;
+            return typeof bytes === 'number' ? bytes : undefined;
+        };
+        const count = (entry: Record<string, unknown>): number => (typeof entry.count === 'number' ? entry.count : 0);
+        const bySize = answer.result.some(entry => size(entry) !== undefined);
+        const largest = answer.result
+            .slice()
+            .sort((a, b) => (bySize ? (size(b) ?? 0) - (size(a) ?? 0) : count(b) - count(a)))
+            .slice(0, top)
+            .map(entry => ({
+                id: entry.id,
+                values: entry.count ?? null,
+                ...(size(entry) !== undefined ? { bytes: size(entry) } : {}),
+                from: entry.firstTs ?? null,
+                to: entry.lastTs ?? null,
+                status: entry.status,
+            }));
+        return { instance: instance.id, summary: answer.summary || {}, largest };
+    }
+
+    /** The backitup instance to use: the given one, or the first one (an enabled one before a disabled one). */
+    private async backupInstance(id?: string): Promise<{ id: string; obj: ioBroker.InstanceObject }> {
+        if (id) {
+            const instance = await this.getInstance(id);
+            if (instance.obj.common?.name !== 'backitup') {
+                throw new Error(`"${instance.id}" is not an instance of the backup adapter backitup`);
+            }
+            return instance;
+        }
+        const view = await this.adapter.getObjectViewAsync(
+            'system',
+            'instance',
+            { startkey: 'system.adapter.backitup.', endkey: 'system.adapter.backitup.香' },
+            { user: this.user },
+        );
+        const instances = view.rows
+            .map(row => row.value)
+            .filter(obj => obj?._id && /^system\.adapter\.backitup\.\d+$/.test(obj._id))
+            .sort((a, b) => Number(!!b.common?.enabled) - Number(!!a.common?.enabled));
+        if (!instances.length) {
+            throw new Error('No backup adapter (backitup) is installed');
+        }
+        return { id: instances[0]._id.replace(/^system\.adapter\./, ''), obj: instances[0] };
+    }
+
+    /**
+     * The backups of backitup: whether one runs, the last and next runs, the history of the runs and, with `stored`
+     * or `storage`, the backup files in the storages (message `list`).
+     */
+    private async listBackups(params: {
+        instance?: string;
+        stored?: boolean;
+        storage?: string;
+    }): Promise<Record<string, unknown>> {
+        const instance = await this.backupInstance(params.instance);
+        const ns = instance.id;
+        const states = await this.readStates([
+            `system.adapter.${ns}.alive`,
+            `${ns}.output.line`,
+            `${ns}.history.json`,
+            ...BACKUP_TYPES.flatMap(type => [
+                `${ns}.oneClick.${type}`,
+                `${ns}.history.${type}LastTime`,
+                `${ns}.history.${type}Success`,
+                `${ns}.info.${type}NextTime`,
+            ]),
+        ]);
+        const val = (id: string): unknown => states[id]?.val ?? null;
+        const alive = !!val(`system.adapter.${ns}.alive`);
+        const native = (instance.obj.native || {}) as Record<string, unknown>;
+        const backups: Record<string, unknown> = {};
+        for (const type of BACKUP_TYPES) {
+            // the CCU backup only if it is set up
+            if (type === 'ccu' && !native.ccuEnabled) {
+                continue;
+            }
+            backups[type] = {
+                running: val(`${ns}.oneClick.${type}`) === true,
+                lastTime: val(`${ns}.history.${type}LastTime`),
+                lastSuccess: val(`${ns}.history.${type}Success`),
+                nextTime: val(`${ns}.info.${type}NextTime`),
+            };
+        }
+        let runs: Record<string, unknown>[] = [];
+        try {
+            const parsed: unknown = JSON.parse(String(states[`${ns}.history.json`]?.val ?? '[]'));
+            runs = Array.isArray(parsed) ? parsed : [];
+        } catch {
+            // no history yet
+        }
+        const result: Record<string, unknown> = {
+            instance: ns,
+            enabled: !!instance.obj.common?.enabled,
+            alive,
+            backups,
+            progress: val(`${ns}.output.line`),
+            runs: runs.slice(0, BACKUP_LIST_COUNT).map(run => ({
+                date: run.date,
+                name: run.name,
+                type: run.type,
+                storage: run.storage,
+                size: run.filesizeBytes ?? run.filesize ?? null,
+                ...(run.error && run.error !== 'none' ? { error: run.error } : {}),
+                ...(typeof run.timestamp === 'number' ? { ts: run.timestamp } : {}),
+            })),
+        };
+        if (params.stored || params.storage) {
+            if (!alive) {
+                result.storedError = `${ns} does not run, so it cannot list the stored backups`;
+                return result;
+            }
+            await this.assertOtherPermission('sendto', `ask "${ns}" for its backups`);
+            const answer = (await this.adapter.sendToAsync(ns, 'list', params.storage || null, {
+                timeout: BACKUP_LIST_TIMEOUT,
+                user: this.user,
+            })) as {
+                error?: unknown;
+                data?: Record<string, Record<string, { path?: string; name?: string; size?: number }[]>>;
+            };
+            if (answer?.error) {
+                result.storedError = typeof answer.error === 'string' ? answer.error : JSON.stringify(answer.error);
+            }
+            const stored: Record<string, Record<string, unknown>> = {};
+            for (const [storage, types] of Object.entries(answer?.data || {})) {
+                for (const [type, files] of Object.entries(types || {})) {
+                    if (!Array.isArray(files) || !files.length) {
+                        continue;
+                    }
+                    // the names hold the time, so the newest come first by name
+                    const sorted = files
+                        .slice()
+                        .sort((a, b) => String(b.name || b.path).localeCompare(String(a.name || a.path)));
+                    stored[storage] ||= {};
+                    stored[storage][type] = {
+                        count: files.length,
+                        bytes: files.reduce((sum, file) => sum + (typeof file.size === 'number' ? file.size : 0), 0),
+                        files: sorted.slice(0, BACKUP_LIST_COUNT).map(file => ({
+                            name: file.name,
+                            path: file.path,
+                            size: file.size ?? null,
+                        })),
+                    };
+                }
+            }
+            result.stored = stored;
+        }
+        return result;
+    }
+
+    /** Start a backup of backitup by its state `oneClick.<type>`, as the button in its tab does. */
+    private async startBackup(params: { type?: BackupType; instance?: string }): Promise<Record<string, unknown>> {
+        const instance = await this.backupInstance(params.instance);
+        const type = params.type || 'iobroker';
+        if (type === 'ccu' && !(instance.obj.native as Record<string, unknown> | undefined)?.ccuEnabled) {
+            throw new Error(`The backup of a Homematic CCU is not set up in ${instance.id}`);
+        }
+        const id = `${instance.id}.oneClick.${type}`;
+        await this.assertStatesWritable([id]);
+        const states = await this.readStates([`system.adapter.${instance.id}.alive`, id]);
+        if (!states[`system.adapter.${instance.id}.alive`]?.val) {
+            throw new Error(`${instance.id} does not run, so it cannot make a backup`);
+        }
+        if (states[id]?.val === true) {
+            return { started: false, running: true, instance: instance.id, type, reason: 'This backup runs already' };
+        }
+        await this.setState(id, true, false);
+        return { started: true, instance: instance.id, type, state: id, progress: `${instance.id}.output.line` };
     }
 
     /**

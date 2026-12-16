@@ -3473,3 +3473,249 @@ describe('explain_state', () => {
         assert.match(badTime.text, /Invalid time \\"yesterday night\\"/);
     });
 });
+
+describe('storage_usage', () => {
+    let ctx;
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('measures the objects and states per owner, with the largest ones', async () => {
+        const ts = Date.now();
+        ctx.objects['0_userdata.0.big'] = {
+            _id: '0_userdata.0.big',
+            type: 'state',
+            common: { name: 'Big', type: 'string', role: 'json', read: true, write: true },
+            native: {},
+        };
+        ctx.states['0_userdata.0.big'] = { val: 'x'.repeat(10_000), ack: true, ts };
+        ctx.objects['system.adapter.admin.0.alive'] = {
+            _id: 'system.adapter.admin.0.alive',
+            type: 'state',
+            common: { name: 'alive', type: 'boolean', role: 'indicator.state', read: true, write: true },
+            native: {},
+        };
+        const data = await callOk(ctx.mcp, 'storage_usage', { top: 3 });
+        assert.deepEqual(data.checked, ['objects', 'states']);
+        assert.equal(data.failed, undefined, JSON.stringify(data.failed));
+
+        const ids = Object.keys(ctx.objects).filter(id => !id.startsWith('_design/'));
+        assert.equal(data.objects.count, ids.length);
+        assert.equal(data.objects.byType.state, ids.filter(id => ctx.objects[id].type === 'state').length);
+        assert.equal(data.objects.byOwner.length, 3);
+        const all = await callOk(ctx.mcp, 'storage_usage', { scope: ['objects'], top: 100 });
+        const hue = all.objects.byOwner.find(owner => owner.owner === 'hue.0');
+        assert.equal(hue?.count, 3, JSON.stringify(all.objects.byOwner));
+        assert.ok(data.objects.bytes >= data.objects.byOwner.reduce((sum, owner) => sum + owner.bytes, 0));
+
+        // like js-controller, only the states with an object
+        assert.equal(data.states.count, Object.keys(ctx.states).filter(id => ctx.objects[id]?.type === 'state').length);
+        assert.equal(data.states.byOwner[0].owner, '0_userdata.0');
+        assert.equal(data.states.largest[0].id, '0_userdata.0.big');
+        assert.ok(data.states.largest[0].bytes > 10_000);
+        // the states of an instance belong to it, as its own objects do
+        assert.ok(
+            data.states.byOwner.some(owner => owner.owner === 'admin.0'),
+            JSON.stringify(data.states.byOwner),
+        );
+    });
+
+    it('asks the history adapters for their statistics only when named', async () => {
+        const instance = (id, common) => ({ _id: `system.adapter.${id}`, type: 'instance', common, native: {} });
+        ctx.objects['system.adapter.history.0'] = instance('history.0', {
+            name: 'history',
+            enabled: true,
+            supportedMessages: { help: true },
+        });
+        // an older sql without the message help
+        ctx.objects['system.adapter.sql.0'] = instance('sql.0', { name: 'sql', enabled: true });
+        ctx.messages.commands = ['getDpStatistics'];
+        const sendToAsync = ctx.adapter.sendToAsync;
+        const asked = [];
+        ctx.adapter.sendToAsync = (target, command, message, options) => {
+            if (command === 'getDpStatistics') {
+                asked.push(target);
+                return Promise.resolve({
+                    success: true,
+                    result: [
+                        { id: 'hue.0.light.state', count: 10, bytes: 100, firstTs: 1, lastTs: 2, status: 'active' },
+                        { id: 'hue.0.gone', count: 5, bytes: 500, status: 'objectMissing' },
+                    ],
+                    summary: { datapoints: 2, values: 15, bytes: 600, byStatus: { active: 1, objectMissing: 1 } },
+                });
+            }
+            return sendToAsync(target, command, message, options);
+        };
+
+        const without = await callOk(ctx.mcp, 'storage_usage', {});
+        assert.equal(without.history, undefined);
+        assert.deepEqual(asked, []);
+
+        const data = await callOk(ctx.mcp, 'storage_usage', { scope: ['history'] });
+        assert.deepEqual(data.checked, ['history']);
+        assert.equal(data.objects, undefined);
+        assert.deepEqual(asked, ['history.0']);
+        assert.deepEqual(data.history, [
+            {
+                instance: 'history.0',
+                summary: { datapoints: 2, values: 15, bytes: 600, byStatus: { active: 1, objectMissing: 1 } },
+                largest: [
+                    { id: 'hue.0.gone', values: 5, bytes: 500, from: null, to: null, status: 'objectMissing' },
+                    { id: 'hue.0.light.state', values: 10, bytes: 100, from: 1, to: 2, status: 'active' },
+                ],
+            },
+        ]);
+        assert.equal(data.failed.length, 1);
+        assert.equal(data.failed[0].instance, 'sql.0');
+        assert.match(data.failed[0].error, /sql\.0 cannot count its values/);
+    });
+});
+
+describe('list_backups and start_backup', () => {
+    let ctx;
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+        const ts = Date.now();
+        ctx.objects['system.adapter.backitup.0'] = {
+            _id: 'system.adapter.backitup.0',
+            type: 'instance',
+            common: { name: 'backitup', enabled: true, supportedMessages: { help: true } },
+            native: { ccuEnabled: false },
+        };
+        Object.assign(ctx.states, {
+            'system.adapter.backitup.0.alive': { val: true, ack: true, ts },
+            'backitup.0.oneClick.iobroker': { val: false, ack: true, ts },
+            'backitup.0.output.line': { val: '[EXIT] 0', ack: true, ts },
+            'backitup.0.history.iobrokerLastTime': { val: '16.12.2026 03:00', ack: true, ts },
+            'backitup.0.history.iobrokerSuccess': { val: true, ack: true, ts },
+            'backitup.0.info.iobrokerNextTime': { val: '17.12.2026 03:00', ack: true, ts },
+            'backitup.0.history.json': {
+                val: JSON.stringify([
+                    {
+                        date: '16.12.2026 03:00',
+                        name: 'iobroker_2026_12_16-03_00_10_backupiobroker.tar.gz',
+                        type: 'iobroker',
+                        storage: 'local',
+                        filesize: '5 MB',
+                        filesizeBytes: 5_000_000,
+                        error: 'none',
+                        timestamp: 1_797_000_000_000,
+                    },
+                    {
+                        date: '15.12.2026 03:00',
+                        name: 'iobroker_2026_12_15-03_00_10_backupiobroker.tar.gz',
+                        type: 'iobroker',
+                        storage: 'dropbox',
+                        filesize: 0,
+                        error: 'ENOSPC',
+                        timestamp: 1_796_900_000_000,
+                    },
+                ]),
+                ack: true,
+                ts,
+            },
+        });
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('lists the last and next runs, and with stored the files in the storages', async () => {
+        const data = await callOk(ctx.mcp, 'list_backups', {});
+        assert.equal(data.instance, 'backitup.0');
+        assert.equal(data.alive, true);
+        assert.deepEqual(data.backups, {
+            iobroker: { running: false, lastTime: '16.12.2026 03:00', lastSuccess: true, nextTime: '17.12.2026 03:00' },
+        });
+        assert.equal(data.progress, '[EXIT] 0');
+        assert.deepEqual(
+            data.runs.map(run => [run.storage, run.size, run.error]),
+            [
+                ['local', 5_000_000, undefined],
+                ['dropbox', 0, 'ENOSPC'],
+            ],
+        );
+        assert.equal(data.stored, undefined);
+
+        const sendToAsync = ctx.adapter.sendToAsync;
+        const messages = [];
+        ctx.adapter.sendToAsync = (target, command, message, options) => {
+            if (command === 'list') {
+                messages.push([target, message]);
+                return Promise.resolve({
+                    error: null,
+                    data: {
+                        local: {
+                            iobroker: [
+                                {
+                                    path: '/backups/iobroker_2026_12_15-03_00_10_backupiobroker.tar.gz',
+                                    name: 'iobroker_2026_12_15-03_00_10_backupiobroker.tar.gz',
+                                    size: 100,
+                                },
+                                {
+                                    path: '/backups/iobroker_2026_12_16-03_00_10_backupiobroker.tar.gz',
+                                    name: 'iobroker_2026_12_16-03_00_10_backupiobroker.tar.gz',
+                                    size: 200,
+                                },
+                            ],
+                            ccu: [],
+                        },
+                    },
+                });
+            }
+            return sendToAsync(target, command, message, options);
+        };
+        const stored = await callOk(ctx.mcp, 'list_backups', { stored: true });
+        assert.deepEqual(stored.stored.local.iobroker.count, 2);
+        assert.deepEqual(stored.stored.local.iobroker.bytes, 300);
+        assert.deepEqual(
+            stored.stored.local.iobroker.files.map(file => file.size),
+            [200, 100],
+        );
+        assert.equal(stored.stored.local.ccu, undefined);
+        await callOk(ctx.mcp, 'list_backups', { storage: 'local' });
+        assert.deepEqual(messages, [
+            ['backitup.0', null],
+            ['backitup.0', 'local'],
+        ]);
+    });
+
+    it('starts a backup once, and refuses what cannot run', async () => {
+        const data = await callOk(ctx.mcp, 'start_backup', {});
+        assert.deepEqual(data, {
+            started: true,
+            instance: 'backitup.0',
+            type: 'iobroker',
+            state: 'backitup.0.oneClick.iobroker',
+            progress: 'backitup.0.output.line',
+        });
+        assert.equal(ctx.states['backitup.0.oneClick.iobroker'].val, true);
+        assert.equal(ctx.states['backitup.0.oneClick.iobroker'].ack, false);
+
+        const again = await callOk(ctx.mcp, 'start_backup', { type: 'iobroker' });
+        assert.equal(again.started, false);
+        assert.equal(again.running, true);
+
+        const ccu = await call(ctx.mcp, 'start_backup', { type: 'ccu' });
+        assert.ok(ccu.isError);
+        assert.match(ccu.text, /Homematic CCU is not set up in backitup\.0/);
+
+        ctx.states['backitup.0.oneClick.iobroker'].val = false;
+        ctx.states['system.adapter.backitup.0.alive'].val = false;
+        const stopped = await call(ctx.mcp, 'start_backup', {});
+        assert.match(stopped.text, /backitup\.0 does not run/);
+
+        const other = await call(ctx.mcp, 'list_backups', { instance: 'admin.0' });
+        assert.match(other.text, /is not an instance of the backup adapter backitup/);
+        delete ctx.objects['system.adapter.backitup.0'];
+        const none = await call(ctx.mcp, 'list_backups', {});
+        assert.match(none.text, /No backup adapter \(backitup\) is installed/);
+    });
+});
