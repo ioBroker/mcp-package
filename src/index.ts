@@ -34,6 +34,7 @@ import {
     USAGE_SCOPES,
     assertValidId,
     idSearch,
+    isScene,
     objectUsages,
     replaceInObject,
     replaceInScript,
@@ -354,6 +355,18 @@ const UNREACH_ROLES = ['indicator.maintenance.unreach', 'indicator.unreach'];
 const REACHABLE_ROLES = ['indicator.reachable'];
 /** Roles of the states that tell that the battery of a device is low */
 const LOWBAT_ROLES = ['indicator.maintenance.lowbat', 'indicator.lowbat'];
+/** `explain_state` looks this many minutes before and after the time */
+const EXPLAIN_MINUTES = 30;
+/** `explain_state` returns at most this many values of the history, the ones closest to the time */
+const EXPLAIN_MAX_CHANGES = 100;
+/** `explain_state` returns at most this many log lines, the ones closest to the time */
+const EXPLAIN_MAX_LOGS = 40;
+/** `explain_state` returns at most this many places where the ID is used */
+const EXPLAIN_MAX_USAGES = 30;
+/** A command (ack=false) to a device that is not confirmed (ack=true) within this time is reported */
+const EXPLAIN_CONFIRM_SECONDS = 30;
+/** The instances of the adapters that keep the history of states */
+const HISTORY_INSTANCE = /^(history|sql|influxdb)\.\d+$/;
 /** An ioBroker backup older than this is reported */
 const BACKUP_MAX_AGE_DAYS = 7;
 /** Errors in the log of this many last hours are reported */
@@ -2534,6 +2547,48 @@ export default class McpServer {
         );
 
         server.registerTool(
+            'explain_state',
+            {
+                title: 'Explain a state change',
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description:
+                    'Explain why a state changed or did not change around a time. Returns the current value with ' +
+                    'who wrote it (`from`, `user` and the script in `c`, resolved to an instance, user or ' +
+                    'script); the values in the history around the time with `ack` and `from`, if a history ' +
+                    'adapter (history, sql, influxdb) logs the state; commands (ack=false) the device did not ' +
+                    `confirm within ${EXPLAIN_CONFIRM_SECONDS} s; whether the instance of the device is enabled, ` +
+                    'runs and is connected; the scripts and scenes that use the ID, its alias target or its ' +
+                    'aliases; and the log lines of that time that mention them, with the warnings and errors of ' +
+                    'the instances involved. `findings` sums it up. The log reaches back as far as the log file ' +
+                    'the host writes now.',
+                inputSchema: {
+                    id: z.string().min(1).describe('State ID, e.g. "hue.0.light.on" or an alias'),
+                    time: z
+                        .string()
+                        .optional()
+                        .describe(
+                            'The moment to explain, ISO 8601, e.g. "2026-12-16T03:00" (without a time zone the one ' +
+                                'of the host). Default: the last change of the value (`lc`)',
+                        ),
+                    minutes: z
+                        .number()
+                        .int()
+                        .min(1)
+                        .max(1440)
+                        .optional()
+                        .describe(`Minutes before and after \`time\` to look at (default ${EXPLAIN_MINUTES})`),
+                },
+            },
+            async args => {
+                try {
+                    return ok({ ok: true, data: await this.explainState(args) });
+                } catch (e) {
+                    return fail(e);
+                }
+            },
+        );
+
+        server.registerTool(
             'list_instances',
             {
                 title: 'List adapter instances',
@@ -4639,7 +4694,7 @@ export default class McpServer {
         limit?: number;
         adapter?: string;
         search?: string;
-    }): Promise<{ logs: Record<string, unknown>[]; newestTs?: number; fileSize?: number }> {
+    }): Promise<{ logs: Record<string, unknown>[]; newestTs?: number; oldestTs?: number; fileSize?: number }> {
         const limit = Math.max(1, params.limit || 200);
         // `search` is a text (case-insensitive) or a regular expression written as /pattern/flags
         let matches: ((message: string) => boolean) | undefined;
@@ -4687,6 +4742,7 @@ export default class McpServer {
                 }
                 let logs = this.parseLogLines(rawList);
                 const newestTs = logs.length ? logs[logs.length - 1].ts : undefined;
+                const oldestTs = logs.length ? logs[0].ts : undefined;
                 // The host appends the size of the log file as the last element: as a string after reading
                 // the file, as a number only if reading failed
                 const last = rawList[rawList.length - 1];
@@ -4722,6 +4778,7 @@ export default class McpServer {
                         host: this.adapter.host,
                     })),
                     newestTs,
+                    oldestTs,
                     fileSize,
                 });
             });
@@ -5061,6 +5118,444 @@ export default class McpServer {
 
         const res = await this.adapter.getHistoryAsync(params.id, options);
         return { id: params.id, values: res?.result || [] };
+    }
+
+    /** A time as ISO 8601 in the time zone of the host, e.g. "2026-12-16T03:00:12+01:00". */
+    private static localTime(ts: number): string {
+        const date = new Date(ts);
+        const pad = (value: number): string => String(Math.trunc(Math.abs(value))).padStart(2, '0');
+        const offset = -date.getTimezoneOffset();
+        return (
+            `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T` +
+            `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+            `${offset < 0 ? '-' : '+'}${pad(offset / 60)}:${pad(offset % 60)}`
+        );
+    }
+
+    /**
+     * The instance whose device or service a state belongs to, e.g. "hue.0" for "hue.0.light.on". None for
+     * aliases, user data, the states of scripts and system states: nobody confirms a command to them.
+     */
+    private static ownerInstance(id: string): string | undefined {
+        const match = id.match(/^([^.]+)\.(\d+)\./);
+        return match && !['alias', '0_userdata', 'javascript', 'system'].includes(match[1])
+            ? `${match[1]}.${match[2]}`
+            : undefined;
+    }
+
+    /**
+     * Who wrote a state, from its `from`, `user` and `c`: an instance, the MCP, the command line, a script (the
+     * javascript adapter puts the ID of the script into `c`) or a user interface.
+     *
+     * @param scriptNames the names of the scripts by their ID
+     */
+    private static describeWriter(
+        scriptNames: Map<string, string>,
+        from: unknown,
+        user?: unknown,
+        c?: unknown,
+    ): string | undefined {
+        if (typeof from !== 'string' || !from) {
+            return undefined;
+        }
+        const byUser = typeof user === 'string' && user ? `, user ${user.replace(/^system\.user\./, '')}` : '';
+        let match = from.match(/^system\.adapter\.([^.]+\.\d+)\.mcp$/);
+        if (match) {
+            return `MCP in ${match[1]}${byUser}`;
+        }
+        match = from.match(/^system\.adapter\.([^.]+)\.(\d+)$/);
+        if (match) {
+            const instance = `${match[1]}.${match[2]}`;
+            if (match[1] === 'javascript') {
+                if (typeof c === 'string' && c.startsWith('script.js.')) {
+                    const name = scriptNames.get(c);
+                    return `script ${name ? `"${name}" ` : ''}(${c}) in ${instance}`;
+                }
+                return `a script in ${instance}`;
+            }
+            if (match[1] === 'admin') {
+                return `${instance}, by hand in admin${byUser}`;
+            }
+            if (match[1] === 'web') {
+                return `${instance}, e.g. a vis view${byUser}`;
+            }
+            if (match[1] === 'scene') {
+                return `${instance}, a scene`;
+            }
+            return `${instance}${byUser}`;
+        }
+        match = from.match(/^system\.host\.([^.]+)\.cli$/);
+        if (match) {
+            return `the command line on ${match[1]}${byUser}`;
+        }
+        match = from.match(/^system\.host\.([^.]+)$/);
+        if (match) {
+            return `js-controller on ${match[1]}`;
+        }
+        return `${from}${byUser}`;
+    }
+
+    /**
+     * Why a state changed or did not change around a time: who wrote it, its history, commands that were not
+     * confirmed, the instance of the device, the scripts, scenes and aliases that use it and the log of that time.
+     */
+    private async explainState(params: {
+        id: string;
+        time?: string;
+        minutes?: number;
+    }): Promise<Record<string, unknown>> {
+        const id = params.id.trim();
+        const obj = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        if (!obj) {
+            throw new Error(`Object "${id}" not found`);
+        }
+        if (obj.type !== 'state') {
+            throw new Error(`"${id}" is a ${obj.type} object, not a state`);
+        }
+        const common = (obj.common || {}) as ioBroker.StateCommon;
+        const state = await this.adapter.getForeignStateAsync(id, { user: this.user });
+        let time = state?.lc || state?.ts || Date.now();
+        if (params.time) {
+            time = new Date(params.time).getTime();
+            if (isNaN(time)) {
+                throw new Error(`Invalid time "${params.time}": expected ISO 8601, e.g. "2026-12-16T03:00"`);
+            }
+        }
+        const minutes = params.minutes ?? EXPLAIN_MINUTES;
+        const start = time - minutes * 60_000;
+        const end = time + minutes * 60_000;
+
+        // An alias writes to its target; the target is written through its aliases too
+        const aliasId = (common as { alias?: { id?: unknown } }).alias?.id;
+        const target =
+            typeof aliasId === 'string'
+                ? aliasId
+                : aliasId && typeof aliasId === 'object'
+                  ? ((aliasId as { write?: string; read?: string }).write ??
+                    (aliasId as { write?: string; read?: string }).read)
+                  : undefined;
+
+        // One pass over all objects: the scripts with their names, the aliases of the ID, the scenes
+        const list = await this.adapter.getObjectListAsync(
+            { startkey: '', endkey: '香' },
+            { sorted: true, user: this.user },
+        );
+        const objects = list.rows.map(row => row.value).filter((one): one is ioBroker.Object => !!one?._id);
+        const scriptNames = new Map<string, string>();
+        for (const one of objects) {
+            if (one.type === 'script') {
+                scriptNames.set(one._id, this.getName(one.common?.name) || one._id);
+            }
+        }
+        const ids = [id, ...(target ? [target] : [])];
+        const aliasScope = new Set<UsageScope>(['aliases']);
+        const idSearches = ids.map(searched => idSearch(searched, false));
+        const aliases = objects
+            .filter(
+                one =>
+                    one._id.startsWith('alias.') &&
+                    one._id !== id &&
+                    idSearches.some(search => objectUsages(one, search, aliasScope).length),
+            )
+            .map(one => one._id);
+        const searches = [...ids, ...aliases].map(searched => ({ searched, search: idSearch(searched, false) }));
+        const sceneScope = new Set<UsageScope>(['scenes']);
+        const usedBy: Record<string, unknown>[] = [];
+        for (const one of objects) {
+            for (const { searched, search } of searches) {
+                const via = searched === id ? {} : { via: searched };
+                if (one.type === 'script') {
+                    const scriptCommon = one.common as Partial<ioBroker.ScriptCommon>;
+                    for (const usage of scriptUsages(
+                        one._id,
+                        typeof scriptCommon.source === 'string' ? scriptCommon.source : '',
+                        scriptCommon.engineType || 'Javascript/js',
+                        search,
+                    )) {
+                        usedBy.push({
+                            scope: 'scripts',
+                            id: one._id,
+                            name: scriptNames.get(one._id),
+                            enabled: !!scriptCommon.enabled,
+                            instance: (scriptCommon.engine || '').replace(/^system\.adapter\./, ''),
+                            place: usage.place,
+                            ...(usage.text ? { text: usage.text } : {}),
+                            ...via,
+                        });
+                    }
+                } else if (isScene(one)) {
+                    for (const usage of objectUsages(one, search, sceneScope)) {
+                        usedBy.push({
+                            scope: 'scenes',
+                            id: one._id,
+                            name: this.getName(one.common?.name) || one._id,
+                            enabled: (one.common as { enabled?: boolean }).enabled !== false,
+                            place: usage.place,
+                            ...via,
+                        });
+                    }
+                }
+            }
+        }
+
+        const describe = (from: unknown, user?: unknown, c?: unknown): string | undefined =>
+            McpServer.describeWriter(scriptNames, from, user, c);
+
+        // The changes in the history, if a history adapter logs the state
+        const historyInstance = Object.entries(common.custom || {}).find(
+            ([instance, settings]) => HISTORY_INSTANCE.test(instance) && (settings as { enabled?: boolean })?.enabled,
+        )?.[0];
+        let changes: { ts: number; val: unknown; ack?: boolean; from?: string }[] = [];
+        let historyError: string | undefined;
+        if (historyInstance) {
+            try {
+                const options: Record<string, unknown> = {
+                    instance: historyInstance,
+                    start,
+                    end,
+                    aggregate: 'none',
+                    count: EXPLAIN_MAX_CHANGES * 5,
+                    ack: true,
+                    from: true,
+                    returnNewestEntries: true,
+                    // not a typed field, but the controller honors it for the ACL checks
+                    user: this.user,
+                };
+                const res = await this.adapter.getHistoryAsync(id, options);
+                // history keeps `ack` and `from` only if set up so, and `ack` as 1 or 0
+                changes = ((res?.result || []) as { ts: number; val: unknown; ack?: unknown; from?: string }[])
+                    .filter(entry => typeof entry?.ts === 'number' && entry.ts >= start && entry.ts <= end)
+                    .map(entry => ({
+                        ...entry,
+                        ack: entry.ack === undefined || entry.ack === null ? undefined : !!entry.ack,
+                    }))
+                    .sort((a, b) => a.ts - b.ts);
+                if (changes.length > EXPLAIN_MAX_CHANGES) {
+                    // the ones closest to the time
+                    changes = changes
+                        .slice()
+                        .sort((a, b) => Math.abs(a.ts - time) - Math.abs(b.ts - time))
+                        .slice(0, EXPLAIN_MAX_CHANGES)
+                        .sort((a, b) => a.ts - b.ts);
+                }
+            } catch (e) {
+                historyError = e instanceof Error ? e.message : String(e);
+            }
+        }
+
+        // The instance of the device, of the target for an alias
+        const owner = McpServer.ownerInstance(target || id);
+        let device: Record<string, unknown> | undefined;
+        if (owner) {
+            const instanceObj = objects.find(one => one._id === `system.adapter.${owner}`);
+            if (!instanceObj) {
+                device = { instance: owner, exists: false };
+            } else {
+                const states = await this.readStates([`system.adapter.${owner}.alive`, `${owner}.info.connection`]);
+                const connection = states[`${owner}.info.connection`];
+                device = {
+                    instance: owner,
+                    enabled: !!instanceObj.common?.enabled,
+                    alive: !!states[`system.adapter.${owner}.alive`]?.val,
+                    ...(connection ? { connected: !!connection.val } : {}),
+                };
+            }
+        }
+
+        // Commands (ack=false) to a device that it did not confirm (ack=true). The states tell it for the last
+        // command. In the history only a different value reported right after a command tells it: a history that
+        // logs changes only leaves out a confirmation with the same value.
+        const unconfirmed: Record<string, unknown>[] = [];
+        if (owner) {
+            changes.forEach((change, index) => {
+                const next = changes[index + 1];
+                if (
+                    change.ack === false &&
+                    next?.ack === true &&
+                    next.ts - change.ts <= EXPLAIN_CONFIRM_SECONDS * 1000 &&
+                    JSON.stringify(next.val) !== JSON.stringify(change.val)
+                ) {
+                    unconfirmed.push({
+                        ts: change.ts,
+                        time: McpServer.localTime(change.ts),
+                        value: change.val,
+                        by: describe(change.from),
+                        reported: next.val,
+                    });
+                }
+            });
+            if (state?.ack === false && Date.now() - state.ts > EXPLAIN_CONFIRM_SECONDS * 1000) {
+                unconfirmed.push({
+                    ts: state.ts,
+                    time: McpServer.localTime(state.ts),
+                    value: state.val,
+                    by: describe(state.from, state.user, state.c),
+                    current: true,
+                });
+            }
+        }
+
+        // The log of that time: lines that mention the ID, its target or aliases or a script that uses it, and the
+        // warnings and errors of the instance of the device and of the instances that wrote the state
+        const mentions = [
+            ...ids,
+            ...aliases,
+            ...new Set(usedBy.filter(w => w.scope === 'scripts').map(w => w.id as string)),
+        ];
+        const writerInstances = new Set<string>(
+            [state?.from, ...changes.map(change => change.from)]
+                .map(from =>
+                    typeof from === 'string' ? from.match(/^system\.adapter\.([^.]+\.\d+)$/)?.[1] : undefined,
+                )
+                .filter((instance): instance is string => !!instance && !instance.startsWith('javascript.')),
+        );
+        if (owner) {
+            writerInstances.add(owner);
+        }
+        let logs: Record<string, unknown>[] = [];
+        let logsFrom: number | undefined;
+        let logError: string | undefined;
+        try {
+            const read = await this.getLogs({ from_ts: start, limit: 5000 });
+            logsFrom = read.oldestTs;
+            logs = read.logs.filter(log => {
+                const ts = log.ts as number;
+                const message = (log.message as string) || '';
+                return (
+                    ts <= end &&
+                    (mentions.some(one => message.includes(one)) ||
+                        (writerInstances.has(log.source as string) && (log.level === 'warn' || log.level === 'error')))
+                );
+            });
+            if (logs.length > EXPLAIN_MAX_LOGS) {
+                logs = logs
+                    .slice()
+                    .sort((a, b) => Math.abs((a.ts as number) - time) - Math.abs((b.ts as number) - time))
+                    .slice(0, EXPLAIN_MAX_LOGS)
+                    .sort((a, b) => (a.ts as number) - (b.ts as number));
+            }
+            logs = logs.map(log => {
+                const entry: Record<string, unknown> = { ...log, time: McpServer.localTime(log.ts as number) };
+                delete entry.host;
+                return entry;
+            });
+        } catch (e) {
+            logError = e instanceof Error ? e.message : String(e);
+        }
+
+        // In short
+        const findings: string[] = [];
+        const value = (val: unknown): string => JSON.stringify(val);
+        if (state) {
+            const by = describe(state.from, state.user, state.c);
+            findings.push(
+                `The value is ${value(state.val)} (ack=${state.ack}) since ${McpServer.localTime(state.lc || state.ts)}` +
+                    `, last written at ${McpServer.localTime(state.ts)}${by ? ` by ${by}` : ''}`,
+            );
+        } else {
+            findings.push('The state has no value');
+        }
+        if (target) {
+            findings.push(`${id} is an alias of ${target}`);
+        }
+        if (!historyInstance) {
+            findings.push(
+                'No history adapter (history, sql, influxdb) logs this state, so only the last write is known',
+            );
+        } else if (historyError) {
+            findings.push(`The history of ${historyInstance} cannot be read: ${historyError}`);
+        } else if (!changes.length) {
+            findings.push(
+                `${historyInstance} has no value of this state between ${McpServer.localTime(start)} and ` +
+                    `${McpServer.localTime(end)}: it was not written then, or not logged`,
+            );
+        } else {
+            const closest = changes.reduce((best, change) =>
+                Math.abs(change.ts - time) < Math.abs(best.ts - time) ? change : best,
+            );
+            const by = describe(closest.from);
+            findings.push(
+                `${changes.length} value(s) in the history of ${historyInstance}; the one closest to ` +
+                    `${McpServer.localTime(time)}: ${value(closest.val)} (ack=${closest.ack}) at ` +
+                    `${McpServer.localTime(closest.ts)}${by ? ` by ${by}` : ''}`,
+            );
+        }
+        if (device) {
+            if (device.exists === false) {
+                findings.push(`The instance ${owner} does not exist`);
+            } else if (!device.enabled) {
+                findings.push(`The instance ${owner} is disabled: commands to the device are not sent`);
+            } else if (!device.alive) {
+                findings.push(`The instance ${owner} does not run: commands to the device are not sent`);
+            } else if (device.connected === false) {
+                findings.push(`The instance ${owner} is not connected to its device or service`);
+            }
+        }
+        for (const entry of unconfirmed) {
+            findings.push(
+                `The command ${value(entry.value)} at ${entry.time as string}${entry.by ? ` by ${entry.by as string}` : ''} ${
+                    entry.current
+                        ? `is still not confirmed (ack=true) by ${owner}`
+                        : `was answered by ${owner} with ${value(entry.reported)} instead`
+                }`,
+            );
+        }
+        const scripts = [...new Set(usedBy.filter(w => w.scope === 'scripts').map(w => w.id as string))];
+        const scenes = [...new Set(usedBy.filter(w => w.scope === 'scenes').map(w => w.id as string))];
+        if (scripts.length || scenes.length) {
+            const disabled = scripts.filter(one => usedBy.some(w => w.id === one && !w.enabled));
+            findings.push(
+                `${scripts.length} script(s) and ${scenes.length} scene(s) use the ID${
+                    aliases.length ? ` or its aliases ${aliases.join(', ')}` : ''
+                }${disabled.length ? `; disabled: ${disabled.join(', ')}` : ''}`,
+            );
+        } else if (aliases.length) {
+            findings.push(`Aliases of the ID: ${aliases.join(', ')}; no script or scene uses them`);
+        }
+        if (logError) {
+            findings.push(`The log cannot be read: ${logError}`);
+        } else if (logsFrom !== undefined && logsFrom > start) {
+            findings.push(`The log that was read reaches back to ${McpServer.localTime(logsFrom)} only`);
+        }
+
+        return {
+            id,
+            name: this.getName(common.name),
+            type: common.type,
+            role: common.role,
+            ...(common.unit ? { unit: common.unit } : {}),
+            ...(target ? { aliasOf: target } : {}),
+            ...(aliases.length ? { aliases } : {}),
+            time: McpServer.localTime(time),
+            window: { from: McpServer.localTime(start), to: McpServer.localTime(end) },
+            findings,
+            state: state
+                ? {
+                      value: state.val,
+                      ack: state.ack,
+                      ts: state.ts,
+                      lc: state.lc,
+                      from: state.from,
+                      ...(state.user ? { user: state.user } : {}),
+                      ...(state.c ? { c: state.c } : {}),
+                      ...(state.q ? { q: state.q } : {}),
+                      by: describe(state.from, state.user, state.c),
+                  }
+                : null,
+            ...(device ? { device } : {}),
+            history: historyInstance || null,
+            changes: changes.map(change => ({
+                ts: change.ts,
+                time: McpServer.localTime(change.ts),
+                value: change.val,
+                ack: change.ack,
+                ...(change.from ? { from: change.from, by: describe(change.from) } : {}),
+            })),
+            ...(unconfirmed.length ? { unconfirmed } : {}),
+            usedBy: usedBy.slice(0, EXPLAIN_MAX_USAGES),
+            ...(usedBy.length > EXPLAIN_MAX_USAGES ? { usedByTotal: usedBy.length } : {}),
+            logs,
+        };
     }
 
     private async listInstances(): Promise<Record<string, unknown>[]> {

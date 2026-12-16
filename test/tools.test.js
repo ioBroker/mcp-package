@@ -3250,3 +3250,226 @@ describe('find_usages and replace_id', () => {
         assert.deepEqual(unused, { id: '0_userdata.0.unused', deleted: true });
     });
 });
+describe('explain_state', () => {
+    let ctx;
+    const now = Date.now();
+    /** The moment to explain: ten minutes ago */
+    const time = now - 10 * 60_000;
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+        const { objects, states } = ctx;
+        objects['system.adapter.hue.0'] = {
+            _id: 'system.adapter.hue.0',
+            type: 'instance',
+            common: { name: 'hue', enabled: true, mode: 'daemon' },
+            native: {},
+        };
+        states['system.adapter.hue.0.alive'] = { val: true, ack: true, ts: now };
+        states['hue.0.info.connection'] = { val: true, ack: true, ts: now };
+        objects['script.js.common.night'] = {
+            _id: 'script.js.common.night',
+            type: 'script',
+            common: {
+                name: 'Night light',
+                enabled: true,
+                engine: 'system.adapter.javascript.0',
+                engineType: 'Javascript/js',
+                source: "schedule('0 3 * * *', () => {\n    setState('hue.0.light.state', true);\n});",
+            },
+            native: {},
+        };
+        objects['script.js.common.dimmer'] = {
+            _id: 'script.js.common.dimmer',
+            type: 'script',
+            common: {
+                name: 'Dimmer',
+                enabled: false,
+                engine: 'system.adapter.javascript.0',
+                engineType: 'Javascript/js',
+                source: "setState('hue.0.light.brightness', 80);",
+            },
+            native: {},
+        };
+        // an alias of the light, switched by a scene
+        objects['alias.0.kitchen.light'] = {
+            _id: 'alias.0.kitchen.light',
+            type: 'state',
+            common: {
+                name: 'Kitchen light',
+                type: 'boolean',
+                role: 'switch',
+                read: true,
+                write: true,
+                alias: { id: 'hue.0.light.state' },
+            },
+            native: {},
+        };
+        objects['scene.0.evening'] = {
+            _id: 'scene.0.evening',
+            type: 'state',
+            common: {
+                name: 'Evening',
+                type: 'boolean',
+                role: 'scene.state',
+                engine: 'system.adapter.scene.0',
+                enabled: true,
+            },
+            native: { members: [{ id: 'alias.0.kitchen.light', setIfTrue: true }] },
+        };
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('explains a change: who wrote it, the history, the device, the scripts and scenes, and the log', async () => {
+        const { objects, states } = ctx;
+        objects['hue.0.light.state'].common.custom = { 'history.0': { enabled: true } };
+        // switched on by the script, confirmed by hue.0
+        states['hue.0.light.state'] = { val: true, ack: true, ts: time + 1000, lc: time, from: 'system.adapter.hue.0' };
+        let options;
+        ctx.adapter.getHistoryAsync = (id, opts) => {
+            options = opts;
+            // history keeps ack as 1 or 0; a command from vis that the lamp answered with another value
+            return Promise.resolve({
+                result: [
+                    { val: true, ts: time - 20 * 60_000, ack: 0, from: 'system.adapter.web.0' },
+                    { val: false, ts: time - 20 * 60_000 + 2000, ack: 1, from: 'system.adapter.hue.0' },
+                    { val: true, ts: time, ack: 0, from: 'system.adapter.javascript.0' },
+                    // outside the window
+                    { val: false, ts: time - 2 * 3_600_000, ack: 1, from: 'system.adapter.hue.0' },
+                ],
+            });
+        };
+        ctx.hostLogs.splice(
+            ctx.hostLogs.length - 2,
+            0,
+            `${logTime(time - 2 * 3_600_000)}  - error: hue.0 (1235) Too old`,
+            `${logTime(time + 500)}  - info: javascript.0 (1240) script.js.common.night: switched on`,
+            `${logTime(time + 700)}  - warn: hue.0 (1235) Bridge answered slowly`,
+            `${logTime(time + 800)}  - info: hue.0 (1235) Polling`,
+            `${logTime(time + 900)}  - error: zigbee.0 (1236) Something else`,
+        );
+
+        const data = await callOk(ctx.mcp, 'explain_state', {
+            id: 'hue.0.light.state',
+            time: new Date(time).toISOString(),
+        });
+
+        assert.equal(options.instance, 'history.0');
+        assert.equal(options.ack, true);
+        assert.equal(options.from, true);
+        assert.equal(options.start, time - 30 * 60_000);
+        assert.equal(options.end, time + 30 * 60_000);
+        assert.equal(data.time, McpServer.localTime(time));
+        assert.equal(data.state.by, 'hue.0');
+        assert.equal(data.history, 'history.0');
+        assert.deepEqual(
+            data.changes.map(change => [change.value, change.ack, change.by]),
+            [
+                [true, false, 'web.0, e.g. a vis view'],
+                [false, true, 'hue.0'],
+                [true, false, 'a script in javascript.0'],
+            ],
+        );
+        assert.deepEqual(
+            data.unconfirmed.map(entry => [entry.value, entry.reported, entry.by]),
+            [[true, false, 'web.0, e.g. a vis view']],
+        );
+        assert.deepEqual(data.device, { instance: 'hue.0', enabled: true, alive: true, connected: true });
+        assert.deepEqual(data.aliases, ['alias.0.kitchen.light']);
+        assert.deepEqual(
+            data.usedBy.map(usage => [usage.scope, usage.id, usage.place, usage.via]),
+            [
+                ['scenes', 'scene.0.evening', 'native.members[0].id', 'alias.0.kitchen.light'],
+                ['scripts', 'script.js.common.night', 'line 2', undefined],
+            ],
+        );
+        assert.equal(data.usedBy[1].name, 'Night light');
+        assert.equal(data.usedBy[1].instance, 'javascript.0');
+        assert.deepEqual(
+            data.logs.map(log => log.message),
+            ['javascript.0 (1240) script.js.common.night: switched on', 'hue.0 (1235) Bridge answered slowly'],
+        );
+        const findings = data.findings.join('\n');
+        assert.match(findings, /^The value is true \(ack=true\) since .*, last written at .* by hue\.0$/m);
+        assert.match(
+            findings,
+            /^3 value\(s\) in the history of history\.0; the one closest to .*: true \(ack=false\) at .* by a script in javascript\.0$/m,
+        );
+        assert.match(
+            findings,
+            /^The command true at .* by web\.0, e\.g\. a vis view was answered by hue\.0 with false instead$/m,
+        );
+        assert.match(findings, /^1 script\(s\) and 1 scene\(s\) use the ID or its aliases alias\.0\.kitchen\.light$/m);
+        assert.doesNotMatch(findings, /log that was read reaches back/);
+    });
+
+    it('explains a state that did not change: no history, the instance does not run, the command is not confirmed', async () => {
+        const { states } = ctx;
+        states['system.adapter.hue.0.alive'] = { val: false, ack: true, ts: now };
+        const ts = now - 5 * 60_000;
+        states['hue.0.light.brightness'] = {
+            val: 80,
+            ack: false,
+            ts,
+            lc: ts,
+            from: 'system.adapter.javascript.0',
+            user: 'system.user.admin',
+            c: 'script.js.common.dimmer',
+        };
+        ctx.adapter.getHistoryAsync = () => Promise.reject(new Error('must not be asked without a history adapter'));
+
+        // without time: the last change
+        const data = await callOk(ctx.mcp, 'explain_state', { id: 'hue.0.light.brightness', minutes: 10 });
+
+        assert.equal(data.time, McpServer.localTime(ts));
+        assert.equal(data.window.from, McpServer.localTime(ts - 10 * 60_000));
+        assert.equal(data.history, null);
+        assert.deepEqual(data.changes, []);
+        assert.equal(data.state.by, 'script "Dimmer" (script.js.common.dimmer) in javascript.0');
+        assert.equal(data.state.c, 'script.js.common.dimmer');
+        assert.deepEqual(data.device, { instance: 'hue.0', enabled: true, alive: false, connected: true });
+        assert.deepEqual(data.unconfirmed, [
+            {
+                ts,
+                time: McpServer.localTime(ts),
+                value: 80,
+                by: 'script "Dimmer" (script.js.common.dimmer) in javascript.0',
+                current: true,
+            },
+        ]);
+        const findings = data.findings.join('\n');
+        assert.match(findings, /^No history adapter \(history, sql, influxdb\) logs this state/m);
+        assert.match(findings, /^The instance hue\.0 does not run: commands to the device are not sent$/m);
+        assert.match(
+            findings,
+            /^The command 80 at .* by script "Dimmer" \(script\.js\.common\.dimmer\) in javascript\.0 is still not confirmed \(ack=true\) by hue\.0$/m,
+        );
+        assert.match(findings, /^1 script\(s\) and 0 scene\(s\) use the ID; disabled: script\.js\.common\.dimmer$/m);
+    });
+
+    it('explains an alias by its target, and refuses what is not a state or not a time', async () => {
+        ctx.states['hue.0.light.state'] = { val: true, ack: true, ts: now, lc: now, from: 'system.adapter.hue.0' };
+        const data = await callOk(ctx.mcp, 'explain_state', { id: 'alias.0.kitchen.light' });
+        assert.equal(data.aliasOf, 'hue.0.light.state');
+        assert.equal(data.device.instance, 'hue.0');
+        assert.ok(data.findings.includes('alias.0.kitchen.light is an alias of hue.0.light.state'));
+        assert.deepEqual(
+            data.usedBy.map(usage => [usage.scope, usage.id, usage.via]),
+            [
+                ['scenes', 'scene.0.evening', undefined],
+                ['scripts', 'script.js.common.night', 'hue.0.light.state'],
+            ],
+        );
+
+        const missing = await call(ctx.mcp, 'explain_state', { id: 'hue.0.nothing' });
+        assert.ok(missing.isError);
+        assert.match(missing.text, /Object \\"hue\.0\.nothing\\" not found/);
+        const channel = await call(ctx.mcp, 'explain_state', { id: 'hue.0.light' });
+        assert.match(channel.text, /is a channel object, not a state/);
+        const badTime = await call(ctx.mcp, 'explain_state', { id: 'hue.0.light.state', time: 'yesterday night' });
+        assert.match(badTime.text, /Invalid time \\"yesterday night\\"/);
+    });
+});

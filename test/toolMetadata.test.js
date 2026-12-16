@@ -24,6 +24,7 @@ const ALL_TOOLS = [
     'delete_orphan_states',
     'delete_script',
     'enable_script',
+    'explain_state',
     'file_exists',
     'find_orphan_states',
     'find_usages',
@@ -134,6 +135,7 @@ const READ_ONLY_TOOLS = [
     'wait_for_state',
     'find_orphan_states',
     'find_usages',
+    'explain_state',
 ];
 
 describe('tool metadata', () => {
