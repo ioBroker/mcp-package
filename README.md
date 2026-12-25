@@ -399,7 +399,7 @@ client calls it and its result is verified:
     ### **WORK IN PROGRESS**
 -->
 ### 1.13.1 (2026-12-25)
-* (@GermanBluefox) Fixed: `enable_script`, `set_log_level` and `restart_instance` are now declared as destructive (`destructiveHint: true`), because they can stop or restart something that runs or change an existing configuration. Clients that rely on this hint could run them without asking
+* (@GermanBluefox) Fixed: `enable_script`, `set_log_level` and `restart_instance` are now declared as destructive (`destructiveHint: true`), because they can stop or restart something that runs or change an existing configuration. Clients that rely on this hint could run them without asking (reported by Nadav Alkaslassy)
 
 ### 1.13.0 (2026-12-16)
 * (@GermanBluefox) Fixed: script tools now accept full ids of scripts in the root folder (`script.js.<name>`) instead of mapping them to `common` (#33)
