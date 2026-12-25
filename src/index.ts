@@ -4002,7 +4002,7 @@ export default class McpServer {
                     title: 'Restart an instance',
                     annotations: {
                         readOnlyHint: false,
-                        destructiveHint: false,
+                        destructiveHint: true,
                         idempotentHint: false,
                         openWorldHint: false,
                     },
@@ -4024,7 +4024,7 @@ export default class McpServer {
                     title: 'Set the log level of an instance',
                     annotations: {
                         readOnlyHint: false,
-                        destructiveHint: false,
+                        destructiveHint: true,
                         idempotentHint: true,
                         openWorldHint: false,
                     },
@@ -4355,7 +4355,7 @@ export default class McpServer {
                     title: 'Start or stop a script',
                     annotations: {
                         readOnlyHint: false,
-                        destructiveHint: false,
+                        destructiveHint: true,
                         idempotentHint: true,
                         openWorldHint: false,
                     },

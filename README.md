@@ -398,6 +398,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) Fixed: `enable_script`, `set_log_level` and `restart_instance` are now declared as destructive (`destructiveHint: true`), because they can stop or restart something that runs or change an existing configuration. Clients that rely on this hint could run them without asking
+
 ### 1.13.0 (2026-12-16)
 * (@GermanBluefox) Fixed: script tools now accept full ids of scripts in the root folder (`script.js.<name>`) instead of mapping them to `common` (#33)
 * (@GermanBluefox) `diagnose` checks the security of the installation with the new scope `security` (only for administrators, without returning passwords or keys): web servers reachable from the network without login or HTTPS, expired certificates and those that expire within 14 days, database servers of objects and states open to the network, the default password of the user `admin`, the members of the group administrator, registered OAuth clients and open MCP sessions (#42)

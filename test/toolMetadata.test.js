@@ -235,6 +235,28 @@ describe('tool metadata', () => {
         }
     });
 
+    it('declares every writing tool destructive, except those that only add something', () => {
+        // Clients may run a tool with destructiveHint=false without asking, so none of these may change,
+        // replace, stop or delete anything that exists
+        const additive = [
+            'write_log',
+            'create_state',
+            'create_alias',
+            'mkdir',
+            'start_backup',
+            'start_instance',
+            'add_instance',
+            'prepare_upload',
+        ];
+        for (const tool of tools.filter(tool => !tool.annotations.readOnlyHint)) {
+            assert.equal(
+                tool.annotations.destructiveHint,
+                !additive.includes(tool.name),
+                `${tool.name}: unexpected destructiveHint`,
+            );
+        }
+    });
+
     it('flags only the network, npm and send_to tools as talking to the outside world', () => {
         for (const tool of tools) {
             assert.equal(
