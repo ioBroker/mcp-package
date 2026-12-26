@@ -641,6 +641,59 @@ describe('reading tools', () => {
         assert.equal(named.room, 'Living room');
     });
 
+    /** An alias light whose states lie directly below a device, which is in the room */
+    const addAliasLamp = () => {
+        ctx.objects['enum.rooms.kitchen'] = {
+            _id: 'enum.rooms.kitchen',
+            type: 'enum',
+            common: { name: { en: 'Kitchen' }, members: ['alias.0.lamps.Kitchen'] },
+            native: {},
+        };
+        ctx.objects['alias.0.lamps.Kitchen'] = {
+            _id: 'alias.0.lamps.Kitchen',
+            type: 'device',
+            common: { name: 'Kitchen lamp' },
+            native: {},
+        };
+        const states = {
+            state: { type: 'boolean', role: 'switch.light', read: true, write: true },
+            brightness: { type: 'number', role: 'level.dimmer', read: true, write: true, min: 0, max: 100 },
+            offline: { type: 'boolean', role: 'indicator.unreach', read: true, write: false },
+        };
+        for (const [name, common] of Object.entries(states)) {
+            const id = `alias.0.lamps.Kitchen.${name}`;
+            ctx.objects[id] = { _id: id, type: 'state', common: { name, ...common }, native: {} };
+        }
+    };
+
+    it('list_devices: states directly below a device are not listed again on their own', async () => {
+        addAliasLamp();
+        const data = await callOk(ctx.mcp, 'list_devices', {});
+        const lamps = data.rooms
+            .flatMap(room => room.devicesInRoom)
+            .filter(device => JSON.stringify(device.controls).includes('alias.0.lamps.Kitchen'));
+        assert.equal(lamps.length, 1);
+        assert.equal(lamps[0].room, 'Kitchen');
+        assert.equal(lamps[0].deviceType, 'dimmer');
+        assert.equal(lamps[0].controls.ON_SET.stateId, 'alias.0.lamps.Kitchen.state');
+    });
+
+    it('list_devices: a smartName on a device names the device detected in it', async () => {
+        addAliasLamp();
+        ctx.objects['alias.0.lamps.Kitchen'].common.smartName = { en: 'Kitchen light', smartType: 'dimmer' };
+        const data = await callOk(ctx.mcp, 'list_devices', {});
+        const lamps = data.rooms
+            .flatMap(room => room.devicesInRoom)
+            .filter(device => JSON.stringify(device.controls).includes('alias.0.lamps.Kitchen'));
+        assert.equal(lamps.length, 1);
+        assert.deepEqual(lamps[0].friendlyDeviceNames, ['Kitchen light']);
+        assert.equal(lamps[0].room, 'Kitchen');
+        // every control is a state, not the device itself
+        for (const control of Object.values(lamps[0].controls)) {
+            assert.equal(ctx.objects[control.stateId].type, 'state');
+        }
+    });
+
     it('list_devices: a room hidden from the smart home (smartName false) is still the room of its devices', async () => {
         ctx.objects['enum.rooms.living_room'].common.smartName = false;
         const data = await callOk(ctx.mcp, 'list_devices', {});

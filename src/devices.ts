@@ -169,6 +169,13 @@ async function functionalitiesAndRooms(
     return [functionalities, rooms];
 }
 
+/**
+ * The channel of an object: the object itself, or the parent of a state. The states of a device without channels
+ * lie directly below the device (e.g. `alias.0.lamps.Kitchen.state`), so it takes the place of the channel.
+ *
+ * @param id ID of the object
+ * @param objects all objects
+ */
 function getChannelId(id: string, objects: Record<string, ioBroker.Object>): string | null {
     if (objects[id]?.type === 'channel') {
         return id;
@@ -176,7 +183,7 @@ function getChannelId(id: string, objects: Record<string, ioBroker.Object>): str
 
     if (objects[id]?.type === 'state') {
         const channelId = parentOf(id);
-        if (objects[channelId] && objects[channelId].type === 'channel') {
+        if (objects[channelId]?.type === 'channel' || objects[channelId]?.type === 'device') {
             return channelId;
         }
     }
@@ -444,9 +451,19 @@ export async function controls(
     // state would take the place of the whole channel: the switch next to the level would be lost, and so would
     // the type of the device.
     const namingStates: string[] = [];
+    // A channel or device has no value, so it cannot be the state of a control. Its smartName names what is detected
+    // in it.
+    const namingParents: string[] = [];
     // process states with defined smartName
     for (const id of idsWithSmartName) {
         const smartName = getSmartNameFromObj(devicesObject[id], adapter.namespace) as SmartNameObject;
+        if (devicesObject[id].type !== 'state') {
+            if (!list.includes(id)) {
+                list.push(id);
+            }
+            namingParents.push(id);
+            continue;
+        }
         if (!smartName.smartType && devicesObject[id].type === 'state') {
             const channelId = getChannelId(id, devicesObject);
             const deviceId = getDeviceId(id, devicesObject);
@@ -550,6 +567,17 @@ export async function controls(
             }
         });
     });
+
+    for (const id of namingParents) {
+        const smartName = getSmartNameFromObj(devicesObject[id], adapter.namespace) as SmartNameObject;
+        const found = detectedControls.filter(c => c.object?.autoDetected && c.object.id === id);
+        // several devices can be detected in one channel: prefer the one of the configured type
+        const control = found.find(c => c.type === smartName.smartType) || found[0];
+        const name = smartName[lang] || smartName.en || smartName.de;
+        if (control && name) {
+            control.groupNames = name.split(',').map(n => n.trim());
+        }
+    }
 
     for (const id of namingStates) {
         const smartName = getSmartNameFromObj(devicesObject[id], adapter.namespace) as SmartNameObject;
