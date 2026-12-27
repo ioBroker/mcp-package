@@ -398,7 +398,7 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 1.14.0 (2026-12-27)
 * (@GermanBluefox) `get_logs`: the search with a regular expression has a time limit, and log messages are limited to 10 000 characters
 * (@GermanBluefox) Presence sensors and mode selections (device types `presence` and `modeSelect`) have named controls: `presence`, `mode` and `actualMode`
 
