@@ -27,7 +27,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { getAiFriendlyStructure, type Room } from './devices';
 import { iobUriParse } from './iob-uri';
-import { Script } from 'node:vm';
+import { Script, runInNewContext } from 'node:vm';
 import { readWindow } from './readWindow';
 import {
     REPLACE_SCOPES,
@@ -324,6 +324,34 @@ interface ScriptProblem {
     approximate?: true;
 }
 
+/** Time limit of a regular expression of `get_logs` (ms) */
+const LOG_REGEXP_TIMEOUT = 1000;
+
+/**
+ * Test many texts with a regular expression, all in one go with a time limit: `node:vm` can stop it.
+ *
+ * @param pattern the regular expression, without the flags `g` and `y`
+ * @param texts the texts to test
+ * @returns for every text whether it matches
+ */
+function testWithTimeout(pattern: RegExp, texts: string[]): boolean[] {
+    try {
+        return runInNewContext(
+            'texts.map(text => pattern.test(text))',
+            { pattern, texts },
+            { timeout: LOG_REGEXP_TIMEOUT },
+        ) as boolean[];
+    } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+            throw new Error(
+                `The regular expression ${pattern} takes too long and was stopped after ${LOG_REGEXP_TIMEOUT} ms. ` +
+                    'Use a simpler one without nested repetitions, or a plain text.',
+            );
+        }
+        throw e;
+    }
+}
+
 /**
  * Check the syntax of a JavaScript like the javascript adapter compiles it: wrapped into an async function, so that
  * `await` is allowed at the top level. Only compiled, never run. For javascript adapters without `checkScript`.
@@ -569,6 +597,10 @@ const SEARCH_LOGS_VERSION = '8.0.0-beta.0';
 const SEARCH_LOGS_TIMEOUT = 30_000;
 /** Log levels from the least to the most severe, like js-controller. */
 const LOG_LEVELS = ['silly', 'debug', 'info', 'warn', 'error'];
+/** Longest regular expression `get_logs` takes as `search` */
+const LOG_REGEXP_LENGTH = 1000;
+/** Longest message of a log entry (characters): `write_log` takes no longer one, `get_logs` cuts longer ones */
+const LOG_MESSAGE_LENGTH = 10_000;
 /** The filters of `get_logs`. */
 interface LogFilter {
     level?: string[];
@@ -3053,7 +3085,7 @@ export default class McpServer {
                 },
                 description: 'Write a message to the ioBroker log',
                 inputSchema: {
-                    message: z.string(),
+                    message: z.string().max(LOG_MESSAGE_LENGTH),
                     level: z.enum(['error', 'warn', 'info', 'debug']).optional().describe('Log level (default "info")'),
                 },
             },
@@ -4945,7 +4977,15 @@ export default class McpServer {
             } else if (entries.length && clean.trim() && !/^\d+$/.test(clean.trim())) {
                 // Continuation line (e.g. a stack trace). The trailing file-size element is a bare number,
                 // which the `\d+` guard skips.
-                entries[entries.length - 1].message += `\n${clean}`;
+                const entry = entries[entries.length - 1];
+                if (entry.message.length < LOG_MESSAGE_LENGTH) {
+                    entry.message += `\n${clean}`;
+                }
+            }
+        }
+        for (const entry of entries) {
+            if (entry.message.length > LOG_MESSAGE_LENGTH) {
+                entry.message = `${entry.message.slice(0, LOG_MESSAGE_LENGTH)}…`;
             }
         }
         return entries;
@@ -4982,11 +5022,14 @@ export default class McpServer {
             }
         }
         // `search` is a text (case-insensitive) or a regular expression written as /pattern/flags
-        let matches: ((message: string) => boolean) | undefined;
+        let matches: ((messages: string[]) => boolean[]) | undefined;
         let searchIsText = false;
         if (params.search) {
             const regExp = params.search.match(/^\/(.+)\/([a-z]*)$/);
             if (regExp) {
+                if (regExp[1].length > LOG_REGEXP_LENGTH) {
+                    throw new Error(`The regular expression is longer than ${LOG_REGEXP_LENGTH} characters`);
+                }
                 let pattern: RegExp;
                 try {
                     // without g/y: test() would continue from the last match
@@ -4996,10 +5039,10 @@ export default class McpServer {
                         `Invalid regular expression ${params.search}: ${e instanceof Error ? e.message : e}`,
                     );
                 }
-                matches = message => pattern.test(message);
+                matches = messages => testWithTimeout(pattern, messages);
             } else {
                 const text = params.search.toLowerCase();
-                matches = message => message.toLowerCase().includes(text);
+                matches = messages => messages.map(message => message.toLowerCase().includes(text));
                 searchIsText = true;
             }
         }
@@ -5009,15 +5052,20 @@ export default class McpServer {
             params.from_ts !== undefined ||
             matches
         );
-        const filter = (entries: LogEntry[]): LogEntry[] =>
-            entries.filter(
+        const filter = (entries: LogEntry[]): LogEntry[] => {
+            const candidates = entries.filter(
                 log =>
                     (!params.level?.length || params.level.includes(log.level)) &&
                     (params.from_ts === undefined || log.ts >= params.from_ts) &&
                     (params.to_ts === undefined || log.ts <= params.to_ts) &&
-                    (!params.adapter || log.source === params.adapter || log.source.startsWith(`${params.adapter}.`)) &&
-                    (!matches || matches(log.message)),
+                    (!params.adapter || log.source === params.adapter || log.source.startsWith(`${params.adapter}.`)),
             );
+            if (!matches) {
+                return candidates;
+            }
+            const found = matches(candidates.map(log => log.message));
+            return candidates.filter((_log, i) => found[i]);
+        };
 
         // The host `getLogs` returns the tail of the log file (≈150 bytes per requested line). When a
         // filter is active, scan a much larger window so error/warn lines are not pushed out by a flood

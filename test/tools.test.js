@@ -142,6 +142,51 @@ describe('reading tools', () => {
         assert.match(invalid.json.error, /Invalid regular expression/);
     });
 
+    it('get_logs stops a regular expression that does not come to an end', async () => {
+        const original = ctx.hostLogs.splice(
+            0,
+            ctx.hostLogs.length,
+            `2026-06-12 11:46:39.802  - info: hue.0 (1) ${'a'.repeat(60)}!`,
+            '100',
+        );
+        try {
+            const start = Date.now();
+            const slow = await call(ctx.mcp, 'get_logs', { search: '/(a+)+$/' });
+            assert.equal(slow.isError, true);
+            assert.match(slow.json.error, /takes too long/);
+            assert.ok(Date.now() - start < 5000, 'the regular expression was not stopped');
+            const fine = await callOk(ctx.mcp, 'get_logs', { search: '/a{60}!$/' });
+            assert.equal(fine.logs.length, 1);
+        } finally {
+            ctx.hostLogs.splice(0, ctx.hostLogs.length, ...original);
+        }
+        const long = await call(ctx.mcp, 'get_logs', { search: `/${'a'.repeat(1001)}/` });
+        assert.equal(long.isError, true);
+        assert.match(long.json.error, /longer than 1000/);
+    });
+
+    it('get_logs cuts very long messages', async () => {
+        const original = ctx.hostLogs.splice(
+            0,
+            ctx.hostLogs.length,
+            '2026-06-12 11:46:39.802  - error: hue.0 (1) failed',
+            ...new Array(50).fill('x'.repeat(1000)),
+            '2026-06-12 11:46:40.802  - info: hue.0 (1) next',
+            '100',
+        );
+        try {
+            const data = await callOk(ctx.mcp, 'get_logs', {});
+            assert.deepEqual(
+                data.logs.map(entry => entry.message.length <= 10_001),
+                [true, true],
+            );
+            assert.ok(data.logs[0].message.startsWith('hue.0 (1) failed\nxxx'));
+            assert.equal(data.logs[1].message, 'hue.0 (1) next');
+        } finally {
+            ctx.hostLogs.splice(0, ctx.hostLogs.length, ...original);
+        }
+    });
+
     describe('get_logs with rotated log files (#54)', () => {
         /** Start of the tail of the current log file in the mock */
         const tailStart = new Date('2026-06-12T11:46:39.802').getTime();
@@ -1027,6 +1072,17 @@ describe('writing tools', () => {
             ctx.logged.some(entry => entry.level === 'warn' && entry.message === 'hello from mcp'),
             'the message did not reach the adapter log',
         );
+    });
+
+    it('write_log takes no message without an end', async () => {
+        const count = ctx.logged.length;
+        await assert.rejects(async () => {
+            const result = await call(ctx.mcp, 'write_log', { message: 'x'.repeat(10_001) });
+            if (result.isError) {
+                throw new Error('refused');
+            }
+        });
+        assert.equal(ctx.logged.length, count);
     });
 
     it('set_object merges into an existing object', async () => {
