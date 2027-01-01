@@ -32,6 +32,7 @@ export interface IotExternalDetectorState extends ExternalDetectorState {
         max?: number;
         unit?: string;
         type?: ioBroker.CommonType;
+        write?: boolean;
         states?: { [value: string]: string };
         role?: string;
         name?: ioBroker.StringOrTranslated;
@@ -397,6 +398,7 @@ export async function controls(
                 min: devicesObject[s.id]?.common?.min,
                 max: devicesObject[s.id]?.common?.max,
                 type: devicesObject[s.id]?.common?.type,
+                write: devicesObject[s.id]?.common?.write,
                 states: devicesObject[s.id]?.common?.states,
                 unit: devicesObject[s.id]?.common?.unit,
                 role: devicesObject[s.id]?.common?.role,
@@ -494,6 +496,7 @@ export async function controls(
                         min: devicesObject[s.id]?.common?.min,
                         max: devicesObject[s.id]?.common?.max,
                         type: devicesObject[s.id]?.common?.type,
+                        write: devicesObject[s.id]?.common?.write,
                         states: devicesObject[s.id]?.common?.states,
                         unit: devicesObject[s.id]?.common?.unit,
                         role: devicesObject[s.id]?.common?.role,
@@ -920,7 +923,8 @@ export async function getAiFriendlyStructure(
                 stateId: state.id,
                 controlType: state.id === device.object?.id ? 'power' : (state.role as ControlType) || 'power',
                 role: state.defaultRole,
-                writable: state.write !== false,
+                // the pattern says what the device type expects, the object what this state can
+                writable: state.write !== false && state.common?.write !== false,
                 readable: state.read !== false,
                 unit: state.common?.unit || state.defaultUnit,
                 min: typeof state.min === 'number' ? state.min : undefined,
