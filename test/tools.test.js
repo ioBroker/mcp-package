@@ -686,6 +686,33 @@ describe('reading tools', () => {
         assert.equal(named.room, 'Living room');
     });
 
+    it('list_devices: a state that cannot be written is no writable control', async () => {
+        ctx.objects['enum.rooms.living_room'].common.members.push('alexa.0.player');
+        ctx.objects['alexa.0.player'] = {
+            _id: 'alexa.0.player',
+            type: 'channel',
+            common: { name: 'Player' },
+            native: {},
+        };
+        const state = (id, role, type, write) => {
+            ctx.objects[id] = {
+                _id: id,
+                type: 'state',
+                common: { name: id, role, type, read: true, write },
+                native: {},
+            };
+        };
+        state('alexa.0.player.state', 'media.state', 'boolean', false);
+        state('alexa.0.player.play', 'button.play', 'boolean', true);
+        state('alexa.0.player.pause', 'button.pause', 'boolean', true);
+        const data = await callOk(ctx.mcp, 'list_devices', {});
+        const devices = data.rooms.flatMap(room => room.devicesInRoom);
+        const player = devices.find(device => device.deviceName === 'Player');
+        const controls = Object.values(player.controls);
+        assert.equal(controls.find(c => c.stateId === 'alexa.0.player.state').writable, false);
+        assert.equal(controls.find(c => c.stateId === 'alexa.0.player.play').writable, true);
+    });
+
     it('list_devices: a room hidden from the smart home (smartName false) is still the room of its devices', async () => {
         ctx.objects['enum.rooms.living_room'].common.smartName = false;
         const data = await callOk(ctx.mcp, 'list_devices', {});
