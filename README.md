@@ -401,6 +401,8 @@ client calls it and its result is verified:
 ### 1.14.0 (2026-12-27)
 * (@GermanBluefox) `get_logs`: the search with a regular expression has a time limit, and log messages are limited to 10 000 characters
 * (@GermanBluefox) Presence sensors and mode selections (device types `presence` and `modeSelect`) have named controls: `presence`, `mode` and `actualMode`
+* (@Garfonso) `list_devices` supports devices whose states lie directly below the device, without a channel in between (e.g. aliases): all their states belong to one device in its room
+* (@Garfonso) `list_devices` uses a `smartName` on a channel or device as the name of the device detected in it
 
 ### 1.13.1 (2026-12-25)
 * (@GermanBluefox) Fixed: `enable_script`, `set_log_level` and `restart_instance` are now declared as destructive (`destructiveHint: true`), because they can stop or restart something that runs or change an existing configuration. Clients that rely on this hint could run them without asking (reported by Nadav Alkaslassy)
